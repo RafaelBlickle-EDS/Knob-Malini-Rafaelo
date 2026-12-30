@@ -31,6 +31,45 @@ void newestFirst(std::vector<Entry *> &v) {
   std::stable_sort(v.begin(), v.end(), [](Entry *a, Entry *b) { return a->due > b->due; });
 }
 
+GifView *gifView(const std::string &id) {
+  for (GifView &v : model.views) if (v.id == id) return &v;
+  return nullptr;
+}
+
+static int viewBytes() {
+  int n = 0;
+  for (GifView &v : model.views) if (v.gif) n += v.gif->size;
+  return n;
+}
+
+const Message *gifPreload() {
+  if (viewBytes() >= VIEW_PRELOAD) return nullptr;
+  for (GifView &v : model.views) if (!v.loaded) return nullptr;   // eines nach dem anderen
+  for (Message &m : model.history) if (!m.link.empty() && !gifView(m.id)) return &m;
+  return nullptr;
+}
+
+void gifKeep(const std::string &id, std::shared_ptr<Gif> gif, bool loaded) {
+  std::vector<GifView> &v = model.views;
+  v.erase(std::remove_if(v.begin(), v.end(), [&](const GifView &x) { return x.id == id; }), v.end());
+  v.push_back({id, gif, loaded});
+  while (v.size() > 1 && viewBytes() > VIEW_LIMIT) v.erase(v.begin());
+}
+
+bool parseMessages(const char *json, std::vector<Message> &out) {
+  JsonDocument doc;
+  if (deserializeJson(doc, json) || !doc.is<JsonArray>()) return false;
+  out.clear();
+  for (JsonObject o : doc.as<JsonArray>()) {
+    Message m;
+    m.id = o["id"] | ""; m.text = o["text"] | ""; m.author = o["author"] | "";
+    m.link = gifTakeLink(m.text);
+    m.at = (time_t)((o["created_at"] | (int64_t)0) / 1000);
+    if (!m.id.empty()) out.push_back(m);
+  }
+  return true;
+}
+
 bool parseEntries(const char *json, std::vector<Entry> &out) {
   JsonDocument doc;
   if (deserializeJson(doc, json) || !doc.is<JsonArray>()) return false;

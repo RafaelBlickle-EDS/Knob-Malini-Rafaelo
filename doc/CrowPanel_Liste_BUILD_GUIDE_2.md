@@ -166,7 +166,7 @@ GET /rest/v1/entries?select=id,title,emoji,due,due_time,location,author,secret&d
 
 **Galerie-Quelle:** einfach aus der Geplant-/Alle-Liste alle Einträge mit nicht-leerem `images` nehmen und deren URLs sammeln (kein Extra-Call nötig).
 
-### 4.3 Abhaken (einziger Schreibzugriff)
+### 4.3 Abhaken
 Eintrag auf „Erlebtes" setzen:
 ```
 PATCH /rest/v1/entries?id=eq.<UUID>
@@ -578,3 +578,77 @@ Häufige Emoji (🏰 ⛷️ 🎪 💡 🔔 …) optional als kleine Mono-/Farb-P
 ---
 
 *Erstellt als Bau-Spezifikation für „Unsere Liste" auf dem CrowPanel-Knob. Datenbank: Supabase-Projekt `<PROJEKT-ID>` (Tabelle `entries`, Bucket `list-images`). Stand: Dezember 2026.*
+
+---
+
+## 13. Chat: Nachrichten empfangen und bestätigen
+
+Rafael schickt eine Nachricht aus der App, Malins Knob zeigt sie an. Der Knob empfängt und bestätigt nur, er antwortet nicht. Zugang (URL, Key, Header) wie in Abschnitt 4.
+
+### 13.1 Tabelle `messages`
+
+| Spalte | Typ | Bedeutung |
+|---|---|---|
+| `id` | uuid | Schlüssel |
+| `text` | text | Inhalt, darf Emojis und einen Link zu einem GIF oder Foto enthalten |
+| `author` | text | `"Rafael"` oder `"Malin"` |
+| `created_at` | bigint | Zeitpunkt in Millisekunden |
+| `seen` | bool | gelesen, Vorgabe `false` |
+
+`seen` setzt **nur der Knob** beim Bestätigen, nie die App.
+
+### 13.2 Abfragen
+
+Etwa alle 5 Sekunden, in jedem Bildschirm, ungelesene Nachrichten der **anderen** Person holen. `<me>` ist der am Knob eingestellte Benutzer. Bei „Neutral" wird nicht abgefragt.
+
+```
+GET /rest/v1/messages?select=id,text,author,created_at&author=neq.<me>&seen=eq.false&order=created_at.asc
+```
+
+### 13.3 Anzeigen
+
+Der Hinweis liegt über dem **Startbildschirm** und bleibt stehen, bis er bestätigt ist.
+
+| Schritt | Display | LEDs |
+|---|---|---|
+| Nachricht wartet | 💌 „Nachricht von Rafael", „Drücken zum Öffnen" (bei mehreren „1 von 3 neuen", Drehen wechselt) | sanft grün pulsierend, 1,8 s je Zyklus, in jedem Bildschirm |
+| Erster Druck oder Tippen | Nachricht öffnet sich und bleibt offen, Drehen scrollt langen Text | weiter grün, bei GIFs vorher Feuerwerk |
+| Zweiter Druck oder Tippen | Nachricht schließt sich und gilt als gelesen, die nächste rückt nach | aus, sobald nichts mehr wartet |
+
+### 13.4 Bestätigen
+
+Je Druck genau die angezeigte Nachricht, damit keine ungelesen verschwindet:
+
+```
+PATCH /rest/v1/messages?id=eq.<UUID>
+Content-Type: application/json
+Prefer: return=minimal
+
+{"seen": true}
+```
+
+Ohne Verbindung merkt sich der Knob die Bestätigung und meldet sie später nach, solange er eingeschaltet bleibt.
+
+### 13.5 GIFs
+
+Enthält `text` einen Link von `tenor.com`, zeigt der Knob das GIF statt des Links. Übriger Text steht als Zeile im Bild. App und Datenbank brauchen dafür nichts Besonderes.
+
+- Die Tenor-Seite nennt die Datei `https://media1.tenor.com/m/<Kennung>AAAAC/….gif`. Mit `AAAAd` kommt dieselbe Größe mit mehr Bildern je Sekunde, mit `AAAAM` eine kleine Fassung (220 px). Der Knob probiert `d`, `C`, `M`.
+- Höchstens 1,5 MB und 640 px je GIF und drei im Voraus. Die Nachricht erscheint erst, wenn ihr GIF geladen ist. Nach zwei Fehlversuchen kommt nur der Text.
+- Beschädigte Dateien werden vor dem Abspielen aussortiert.
+
+### 13.6 Fotos
+
+Enthält `text` einen Link in den eigenen Supabase-Speicher (`/storage/v1/object/public/…`), zeigt der Knob das Foto im ganzen Kreis, mit demselben Ablauf wie beim GIF. Nur JPEG, höchstens 5 MB, die Mitte wird quadratisch ausgeschnitten. Die App sollte auf höchstens 1000 px verkleinern, dann ist es in etwa einer Sekunde da.
+
+### 13.7 Verlauf
+
+Menüpunkt 💌 „Nachrichten", vor den Einstellungen. Zeigt die letzten 30 gelesenen und eigenen Nachrichten, neueste zuerst: Absender, Zeit, Text. Drehen scrollt langen Text und blättert dann weiter, GIFs spielen von selbst. Die neuesten lädt der Knob im Hintergrund voraus (bis 1,5 MB, höchstens 3 MB im Speicher). Drücken führt zur Übersicht. Ungelesene erscheinen erst nach dem Bestätigen.
+
+```
+GET /rest/v1/messages?select=id,text,author,created_at&or=(seen.eq.true,author.eq.<me>)&order=created_at.desc&limit=30
+```
+
+### 13.8 Später möglich
+
+- Schnell-Antworten (❤️ / „Ich denk an dich" / „Bis gleich!") per `POST /rest/v1/messages` mit `{"text":"❤️","author":"<Knob-Benutzer>","created_at":<ms>}`.

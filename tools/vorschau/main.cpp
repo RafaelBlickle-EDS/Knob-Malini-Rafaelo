@@ -8,6 +8,7 @@
 #include <iterator>
 #include <lvgl.h>
 #include <stdio.h>
+#include <string.h>
 #include <string>
 
 static uint16_t frame[240 * 240];
@@ -18,6 +19,10 @@ void boardSetBrightness(int) {}
 void boardRing(const uint32_t *) {}
 void netPortal(bool on) { model.net = on ? NET_SETUP : NET_OFFLINE; uiRefresh(); }
 void netSetDone(const std::string &, bool) {}   // die Vorschau schreibt nie in die Datenbank
+void netLoadGif(const std::string &id, const std::string &) { gifKeep(id, nullptr, false); }
+void netSeen(const std::string &) {}
+bool pinNeeded() { return true; }
+bool pinCorrect(const std::string &pin) { return pin == "1290"; }
 void settingsSave() {}
 
 static std::string file(const std::string &path) {
@@ -39,6 +44,15 @@ static void shot(const char *name) {
   fprintf(f, "P6 240 240 255\n");
   for (uint16_t p : frame) { fputc((p >> 11) * 255 / 31, f); fputc((p >> 5 & 63) * 255 / 63, f); fputc((p & 31) * 255 / 31, f); }
   fclose(f);
+}
+
+// GIF- oder JPEG-Datei wie aus dem Netz
+static std::shared_ptr<Gif> media(const std::string &path) {
+  std::string data = file(path);
+  if (data.size() > 2 && (uint8_t)data[0] == 0xff) return std::make_shared<Gif>((uint8_t *)photoDecode((uint8_t *)data.data(), data.size()), 115200, true);
+  uint8_t *copy = (uint8_t *)malloc(data.size());
+  memcpy(copy, data.data(), data.size());
+  return std::make_shared<Gif>(copy, (int)data.size());
 }
 
 static void home() { demoFill(); keys("BBBB"); }
@@ -72,9 +86,9 @@ int main(int argc, char **argv) {
   lv_display_set_flush_cb(d, [](lv_display_t *x, const lv_area_t *, uint8_t *) { lv_display_flush_ready(x); });
   demoFill();
   uiInit();
-  if (argc > 3) return live(argv[2], argv[3]);
+  if (argc > 3 && argv[2][0] != '-') return live(argv[2], argv[3]);
   shot("home1");
-  keys("R"); shot("home2"); keys("R"); shot("home3"); keys("R"); shot("home4"); keys("R"); shot("home5");
+  keys("R"); shot("home2"); keys("R"); shot("home3"); keys("R"); shot("home4"); keys("R"); shot("home5"); keys("R"); shot("home6");
   home(); keys("RP"); shot("liste1"); keys("R"); shot("liste2"); keys("R"); shot("liste3"); keys("RR"); shot("liste4");
   keys("LLLLL"); shot("filter1"); keys("PP"); shot("filter2"); keys("PP");
   home(); keys("P"); shot("detail1"); keys("RRRRR"); shot("detail2"); keys("P"); shot("dialog");
@@ -82,8 +96,32 @@ int main(int argc, char **argv) {
   home(); keys("RPRPRRRRRRRR"); shot("detail3");
   home(); keys("RRP"); shot("erlebtes");
   home(); keys("RRRP"); shot("galerie1"); keys("R"); shot("galerie2"); keys("R"); shot("galerie3");
-  home(); keys("RRRRP"); shot("einst1"); keys("P"); shot("benutzer1"); keys("R"); shot("benutzer2"); keys("BRP"); shot("hell");
+  home(); keys("RRRRP"); shot("chat1"); keys("R"); shot("chat2"); keys("RR"); shot("chat3"); keys("RR"); shot("chat4");
+  for (int i = 1; i < argc - 1; i++) if (argv[i] == std::string("--gif")) {
+    gifKeep("h3", media(argv[i + 1]), true);
+    uiRefresh(); shot("chat5");
+    model.history.insert(model.history.begin(), model.history[0]); model.history[0].id = "neu"; uiRefresh(); shot("chat6");
+  }
+  home(); keys("RRRRPLLL"); run(500); shot("zurueck1");          // Liste, Rueckfrage, weiter links = Uebersicht
+  home(); keys("RRRRPLRR"); shot("zurueck2");                    // nach rechts = wieder in der Liste
+  home(); model.history.clear(); model.historyLoaded = true; keys("RRRRP"); shot("chat_leer");
+  home(); keys("RRRRRP"); shot("einst1"); keys("P"); keys("RPRR"); shot("pin1"); keys("PPP"); shot("pin2");
+  keys("RPRRPLPP"); shot("benutzer1"); keys("R"); shot("benutzer2"); keys("BRP"); shot("hell");
   keys("BRP"); shot("intervall"); keys("BRP"); shot("wlan"); keys("BRP"); shot("status");
+  home(); model.messages = {{"m1", "Ich denk an dich ❤️ Bis gleich! 😘", "Rafael"}}; uiRefresh(); shot("mail1"); run(600); keys("P"); run(600); shot("mail2");
+  model.messages.push_back({"m2", "Bringst du auf dem Heimweg bitte noch Brot, Käse und etwas Süßes mit? Ich koche heute Abend, um sieben ist alles fertig 🍕🍷 Freu mich schon sehr auf dich 👍🏽", "Rafael"});
+  model.messages.push_back({"m3", "❤️", "Rafael"});
+  uiRefresh(); run(600); keys("P"); run(600); keys("RL"); shot("mail3"); run(600); keys("P"); run(600); shot("mail4"); keys("RRRR"); shot("mail5");
+  for (int i = 0; i < 3; i++) { run(700); keys("P"); }
+  shot("mail6"); if (!model.messages.empty()) { printf("FEHLER: Nachrichten nicht bestaetigt\n"); return 1; }
+  for (int i = 1; i < argc - 1; i++) if (argv[i] == std::string("--gif")) {   // eigene GIF-Datei ansehen
+    Message m; m.id = "g"; m.author = "Rafael"; m.text = "Für dich 😘"; m.link = "x"; m.gif = media(argv[i + 1]);
+    home(); model.messages = {m}; uiRefresh(); shot("gif1"); run(600); keys("P"); shot("gif2"); run(1000); shot("gif3");
+    run(20000); shot("gif4");
+    keys("P"); if (!model.messages.empty()) { printf("FEHLER: GIF nicht bestaetigt\n"); return 1; }
+  }
+  home(); model.entries[0].dueEnd = "2027-01-06"; uiRefresh(); shot("home_zeitraum");
+  model.entries[0].dueEnd = "2027-02-02"; uiRefresh(); shot("home_zeitraum2"); keys("RRRP"); shot("galerie_zeitraum");
   home(); model.net = NET_LOADING; uiRefresh(); shot("laden");
   model.net = NET_OFFLINE; uiRefresh(); shot("offline"); keys("P"); shot("setup");
   home(); model.entries.clear(); keys("RP"); shot("leer");

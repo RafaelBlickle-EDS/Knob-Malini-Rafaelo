@@ -3,12 +3,15 @@ import sys
 from PIL import Image, ImageDraw, ImageFont
 
 GROUPS = [
-    ("Start – drehen wechselt den Bereich", [("home1", "Nächster Termin"), ("home2", "Geplant"), ("home3", "Galerie"), ("home4", "Einstellungen")]),
-    ("Geplant – drehen blättert", [("liste1", "Eintrag"), ("liste2", "Zeitraum"), ("liste3", "Geheim, verdeckt"), ("liste4", "Ort")]),
-    ("Filter und Leerzustand", [("filter1", "Filter gewählt"), ("filter2", "Nur Orte"), ("leer", "Nichts geplant")]),
-    ("Eintrag und Abhaken", [("detail1", "Detail"), ("detail2", "Weitergedreht"), ("dialog", "Rückfrage"), ("erlebt", "Abgehakt")]),
+    ("Start – drehen wechselt den Bereich", [("home1", "Nächster Termin"), ("home2", "Ideen"), ("home3", "Erlebtes"), ("home4", "Galerie")]),
+    ("Start, Fortsetzung", [("home5", "Nachrichten"), ("home6", "Einstellungen"), ("home_zeitraum", "Zeitraum"), ("erlebtes", "Erlebtes")]),
+    ("Neue Nachricht", [("mail1", "Umschlag"), ("mail2", "Geöffnet"), ("mail3", "Mehrere"), ("mail4", "Langer Text")]),
+    ("Nachrichten – drehen blättert", [("chat1", "Neueste"), ("chat2", "Ältere"), ("chat3", "Weitergedreht"), ("chat4", "GIF lädt")]),
+    ("Ideen – drehen blättert", [("liste1", "Eintrag"), ("liste2", "Zeitraum"), ("liste3", "Geheim, verdeckt"), ("liste4", "Ort")]),
+    ("Filter und Leerzustand", [("filter1", "Filter gewählt"), ("filter2", "Nur Orte"), ("leer", "Keine Ideen")]),
+    ("Eintrag", [("detail1", "Detail"), ("detail2", "Weitergedreht")]),
     ("Fotos", [("detail3", "Foto im Eintrag"), ("galerie1", "Galerie 1"), ("galerie2", "Galerie 2"), ("galerie3", "Galerie 3")]),
-    ("Einstellungen", [("einst1", "Menü"), ("benutzer1", "Benutzer"), ("benutzer2", "Malin gewählt"), ("hell", "Helligkeit")]),
+    ("Einstellungen", [("einst1", "Menü"), ("pin1", "Code"), ("benutzer2", "Malin gewählt"), ("hell", "Helligkeit")]),
     ("Einstellungen, Fortsetzung", [("intervall", "Intervall"), ("wlan", "WLAN"), ("status", "Status")]),
     ("Verbindung", [("laden", "Laden"), ("offline", "Kein WLAN"), ("setup", "WLAN einrichten")]),
 ]
@@ -16,7 +19,7 @@ D, CELL, ROW, LEFT = 300, 350, 420, 40
 
 
 def font(size):
-    for p in ("/System/Library/Fonts/Helvetica.ttc", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"):
+    for p in ("C:/Windows/Fonts/arial.ttf", "/System/Library/Fonts/Helvetica.ttc", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"):
         try:
             return ImageFont.truetype(p, size)
         except OSError:

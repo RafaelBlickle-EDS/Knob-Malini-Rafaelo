@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Erzeugt Schriften, Icons und Beispielfotos fuer firmware/Knob und die Vorschau.
-Aufruf: assets.py <Montserrat[wght].ttf> <Ordner mit Noto-Emoji-PNGs, z.B. 1f3af.png>
+Aufruf: assets.py <Montserrat[wght].ttf> <Ordner mit Noto-Emoji-PNGs, z.B. 1f3af.png> <Ordner mit Emojis fuer Nachrichten>
+Statt der Schriftdatei "-": nur Icons und Emojis erzeugen.
 Quellen: Montserrat (OFL 1.1), Noto Emoji (Apache 2.0)."""
 import sys, math, random
 from pathlib import Path
@@ -97,10 +98,22 @@ extern "C" {{
 typedef struct {{ const char *emoji; const lv_image_dsc_t *big, *mid, *small; }} Icon;
 extern const Icon ICONS[];
 extern const int ICON_COUNT;
+typedef struct {{ uint32_t code; const lv_image_dsc_t *image; }} Emoji;   // in Nachrichten, 20 px
+extern const Emoji EMOJIS[];
+extern const int EMOJI_COUNT;
 #ifdef __cplusplus
 }}
 #endif
 """, encoding="utf-8")
+
+
+def emojis(folder):
+    c, table = [HEAD + '#include "assets.h"\n'], []
+    for p in sorted(Path(folder).glob("*.png")):
+        c.append("static " + image(f"emoji_{p.stem}", Image.open(p).convert("RGBA").resize((20, 20), Image.LANCZOS)).replace("\nconst", "\nstatic const"))
+        table.append(f"  {{0x{p.stem}, &emoji_{p.stem}}},")
+    c.append("const Emoji EMOJIS[] = {\n" + "\n".join(table) + f"\n}};\nconst int EMOJI_COUNT = {len(table)};\n")
+    (OUT / "emojis.c").write_text("".join(c).replace("static static", "static"), encoding="utf-8")
 
 
 def sky(top, bottom):
@@ -143,7 +156,9 @@ def photos():
     (OUT.parent.parent / "tools/vorschau/demo_photos.c").write_text("".join(src), encoding="utf-8")
 
 
-for spec in FONTS:
-    font(sys.argv[1], *spec)
+if sys.argv[1] != "-":
+    for spec in FONTS:
+        font(sys.argv[1], *spec)
+    photos()
 icons(sys.argv[2])
-photos()
+emojis(sys.argv[3])

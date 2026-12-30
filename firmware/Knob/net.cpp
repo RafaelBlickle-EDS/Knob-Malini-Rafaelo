@@ -10,11 +10,17 @@
 #include <NetworkClientSecure.h>
 #include <Preferences.h>
 #include <time.h>
+#include <esp_heap_caps.h>
+#include <esp_task_wdt.h>
+#include <mbedtls/platform.h>
+#include <algorithm>
+#include <map>
 #include <set>
 
 static const char *AP_NAME = "MalinRafael-Knob";
-static const uint32_t CONNECT_MS = 15000, RETRY_MS = 10000;
+static const uint32_t CONNECT_MS = 15000, RETRY_MS = 10000, CHAT_MS = 5000, HISTORY_MS = 30000;
 static const int MAX_PHOTO = 5 * 1024 * 1024, MAX_PHOTOS = 24;   // je 115 KB im PSRAM
+static const int MAX_GIF = 1536 * 1024, MAX_GIFS = 3;             // so viele werden im Voraus geladen
 // Alle Felder: eine umbenannte Spalte in der Liste wuerde sonst die ganze Abfrage scheitern lassen
 static const char *QUERY = "/rest/v1/entries?select=*&order=created_at.asc";
 
@@ -31,6 +37,15 @@ static struct {
   int wantPortal = -1;           // -1 nichts, 0 schliessen, 1 oeffnen
   uint32_t interval = 30000;
   time_t updated = 0;
+  std::string me;                // Benutzer des Knobs, leer = keine Nachrichten
+  std::vector<Message> messages;
+  bool messagesFresh = false;
+  std::vector<Message> history;
+  bool historyFresh = false;
+  std::string wantId, wantLink;  // im Verlauf geoeffnetes GIF
+  std::string gifId;             // fertig geladen (gif leer = gescheitert)
+  std::shared_ptr<Gif> gif;
+  std::vector<std::string> seen; // bestaetigt, noch nicht an Supabase gemeldet
 } shared;
 
 struct Guard {
@@ -46,6 +61,7 @@ static String ssid, password, portalSsid, portalPassword, networkOptions, lastRe
 static bool portalOpen = false, portalSubmitted = false;
 static std::vector<std::string> wantedPhotos;
 static std::set<std::string> triedPhotos;
+static std::map<std::string, int> photoTries;   // nur Verbindungsfehler
 
 // ---------- Einrichtungsportal ----------
 
@@ -147,7 +163,7 @@ static bool begin(HTTPClient &http, NetworkClientSecure &client, const String &u
   return true;
 }
 
-// Einziger Schreibzugriff: done setzen. false = spaeter noch einmal versuchen
+// Schreibt done. false = spaeter noch einmal versuchen
 static bool sendChange(const Change &c) {
   for (char ch : c.id) if (!isalnum(ch) && ch != '-') return true;
   NetworkClientSecure client;
@@ -182,6 +198,9 @@ static bool fetchEntries() {
     newestFirst(order);
     for (Entry *e : order) for (auto &url : e->images) wantedPhotos.push_back(url);
   }
+  static int loads = 0;
+  if (loads++ % 10 == 0) Serial.printf("Liste ok, frei: intern %u KB (kleinster Stand %u), PSRAM %u KB\n", (unsigned)(ESP.getFreeHeap() >> 10),
+                                        (unsigned)(ESP.getMinFreeHeap() >> 10), (unsigned)(ESP.getFreePsram() >> 10));
   Guard g;
   shared.updated = time(nullptr);
   if (!shared.changes.empty()) return true;   // gerade abgehakt: diese Antwort ist schon veraltet
@@ -193,21 +212,24 @@ static bool fetchEntries() {
   return true;
 }
 
-static uint16_t *fetchPhoto(const std::string &url) {
+static uint16_t *fetchPhoto(const std::string &url, bool &reached) {
+  reached = true;
   if (url.rfind(SUPA_URL "/storage/", 0) != 0) return nullptr;   // nur eigener Speicher
   NetworkClientSecure client;
   HTTPClient http;
   if (!begin(http, client, url.c_str(), false)) return nullptr;
   uint16_t *pixels = nullptr;
   int code = http.GET(), size = http.getSize(), got = 0;
+  reached = code > 0;
   uint32_t start = millis(), last = start;
   uint8_t *data = code == 200 && size > 0 && size <= MAX_PHOTO ? (uint8_t *)photoAlloc(size) : nullptr;
   if (data) {
     NetworkClient *stream = http.getStreamPtr();
+    int reads = 0;   // ab und zu abgeben, sonst kommt der Leerlauf-Task nie dran
     while (got < size && millis() - last < 8000) {
       int n = stream->available();
       if (n > 0) n = stream->read(data + got, min(n, size - got));
-      if (n > 0) { got += n; last = millis(); }
+      if (n > 0) { got += n; last = millis(); if (++reads % 16 == 0) delay(1); }
       else if (!stream->connected()) break;
       else delay(2);
     }
@@ -271,8 +293,10 @@ static void netTask(void *) {
     } else if (online && synced) {
       for (auto &url : wantedPhotos) {   // je Durchlauf ein Foto, dazwischen Liste und Abhaken
         if (triedPhotos.size() >= MAX_PHOTOS || triedPhotos.count(url)) continue;
-        uint16_t *pixels = fetchPhoto(url);
+        bool reached;
+        uint16_t *pixels = fetchPhoto(url, reached);
         if (WiFi.status() != WL_CONNECTED && !pixels) break;   // Verbindung weg: spaeter erneut
+        if (!reached && ++photoTries[url] < 5) break;
         triedPhotos.insert(url);
         Guard g;
         shared.photos.push_back({url, pixels});
@@ -289,7 +313,205 @@ static void netTask(void *) {
   }
 }
 
+// ---------- Nachrichten ----------
+
+// Eigener Task, damit ein grosses Foto die Abfrage nicht aufhaelt. Die Verbindung bleibt offen,
+// sonst kaeme alle fuenf Sekunden ein neuer TLS-Aufbau dazu.
+static int chatRequest(HTTPClient &http, NetworkClientSecure &client, const String &path, const char *patch, String *reply) {
+  if (!begin(http, client, String(SUPA_URL "/rest/v1/messages?") + path, true)) return -1;
+  int code;
+  if (patch) {
+    http.addHeader("Content-Type", "application/json");
+    http.addHeader("Prefer", "return=minimal");
+    code = http.sendRequest("PATCH", patch);
+  } else {
+    code = http.GET();
+  }
+  if (code > 0) {
+    String body = http.getString();   // immer leeren, sonst ist die Verbindung nicht wiederverwendbar
+    if (reply) *reply = body;
+  }
+  http.end();
+  if (code <= 0) client.stop();
+  return code;
+}
+
+// Antwort lesen, hoechstens limit Bytes. whole: nur mit bekannter Laenge und vollstaendig
+static uint8_t *download(const std::string &url, int limit, bool whole, int &got) {
+  got = 0;
+  NetworkClientSecure client;
+  HTTPClient http;
+  if (!begin(http, client, url.c_str(), false)) return nullptr;
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);   // kurze Links von "Teilen"
+  if (!whole) http.useHTTP10(true);                         // ohne Stueckelung, der Anfang wird direkt gelesen
+  int code = http.GET(), size = http.getSize();
+  bool ok = code == 200 && (whole ? size > 0 && size <= limit : true);
+  int want = whole ? size : size > 0 ? min(size, limit) : limit;
+  uint8_t *data = ok ? (uint8_t *)photoAlloc(want + 1) : nullptr;
+  if (data) {
+    NetworkClient *stream = http.getStreamPtr();
+    int reads = 0;   // ab und zu abgeben, sonst kommt der Leerlauf-Task nie dran
+    uint32_t last = millis();
+    while (got < want && millis() - last < 8000) {
+      int n = stream->available();
+      if (n > 0) n = stream->read(data + got, min(n, want - got));
+      if (n > 0) { got += n; last = millis(); if (++reads % 16 == 0) delay(1); }
+      else if (!stream->connected()) break;
+      else delay(2);
+    }
+    data[got] = 0;
+  }
+  client.stop();
+  http.end();
+  if (code != 200) Serial.printf("GIF: HTTP %d\n", code);
+  if (data && whole && got != size) { free(data); data = nullptr; }
+  return data;
+}
+
+// Ein Link auf die Tenor-Seite nennt die Datei gleich am Anfang des HTML
+static std::shared_ptr<Gif> fetchGif(const std::string &link) {
+  if (gifIsPhoto(link)) {
+    bool reached;
+    uint16_t *px = fetchPhoto(link, reached);   // nimmt nur den eigenen Speicher an
+    Serial.printf("Foto aus Nachricht: %s\n", px ? "ok" : "nicht ladbar");
+    return px ? std::make_shared<Gif>((uint8_t *)px, PHOTO_SIZE * PHOTO_SIZE * 2, true) : nullptr;
+  }
+  uint32_t start = millis();
+  std::string source = link;
+  int size = 0;
+  if (gifMedia(source, 0).empty()) {
+    uint8_t *page = download(link, 48 * 1024, false, size);
+    if (!page) return nullptr;
+    source = (const char *)page;
+    free(page);
+  }
+  for (char version : {'d', 'C', 'M'}) {   // beste zuerst, zu grosse werden vor dem Laden abgelehnt
+    std::string url = gifMedia(source, version);
+    if (url.empty()) break;
+    uint8_t *data = download(url, MAX_GIF, true, size);
+    if (!data) continue;
+    if (!gifValid(data, size)) { free(data); continue; }
+    Serial.printf("GIF: Fassung %c, %dx%d, %d Bytes in %lu ms\n", version, data[6] | data[7] << 8, data[8] | data[9] << 8, size,
+                  (unsigned long)(millis() - start));
+    return std::make_shared<Gif>(data, size);
+  }
+  Serial.println("GIF: nicht ladbar");
+  return nullptr;
+}
+
+static void chatTask(void *) {
+  static NetworkClientSecure client;
+  static HTTPClient http;
+  uint32_t last = 0, wait = 0, lastHistory = 0;
+  bool historyDue = true, polled = false;
+  std::string lastMe;
+  int lastCode = 200;
+  struct Loading { std::shared_ptr<Gif> gif; int tries = 0; };
+  std::map<std::string, Loading> gifs;   // nach id der Nachricht
+  for (;;) {
+    delay(100);
+    std::string me, seen, wantId, wantLink;
+    bool portal;
+    {
+      Guard g;
+      me = shared.me;
+      portal = shared.portal;
+      if (!shared.seen.empty()) seen = shared.seen.front();
+      wantId = shared.wantId;
+      wantLink = shared.wantLink;
+    }
+    if (me != lastMe) { lastMe = me; wait = 0; gifs.clear(); historyDue = true; }
+    if (me.empty() || portal || WiFi.status() != WL_CONNECTED) { client.stop(); wait = 0; continue; }
+    if (!wantId.empty() && polled) {     // zwischen zwei GIFs immer erst nach neuen Nachrichten sehen
+      polled = false;
+      wait = 0;
+      client.stop();
+      std::shared_ptr<Gif> gif = fetchGif(wantLink);
+      Guard g;
+      if (shared.wantId == wantId) shared.wantId.clear();
+      shared.gifId = wantId;
+      shared.gif = gif;
+      continue;
+    }
+    if (millis() - last < wait) continue;
+
+    if (!seen.empty()) {
+      int code = chatRequest(http, client, String("id=eq.") + seen.c_str(), "{\"seen\":true}", nullptr);
+      Serial.printf("Gelesen: HTTP %d\n", code);
+      last = millis();
+      wait = 2000;
+      if (code >= 200 && code < 500) {   // sonst gleich noch einmal
+        Guard g;
+        shared.seen.erase(shared.seen.begin());
+        wait = 0;
+        historyDue = true;
+      }
+      continue;
+    }
+
+    polled = true;
+    String reply;
+    int code = chatRequest(http, client, String("select=id,text,author,created_at&author=neq.") + me.c_str() +
+                           "&seen=eq.false&order=created_at.asc&limit=50", nullptr, &reply);
+    last = millis();
+    wait = code > 0 ? CHAT_MS : 1000;    // abgelaufene Verbindung: gleich neu aufbauen
+    if (code != lastCode) Serial.printf("Nachrichten: HTTP %d\n", code);
+    lastCode = code;
+    std::vector<Message> messages;
+    if (code != 200 || !parseMessages(reply.c_str(), messages)) continue;
+
+    // Bestaetigte GIFs freigeben. Eine Nachricht erscheint erst, wenn ihr GIF da ist oder zweimal scheiterte
+    for (auto it = gifs.begin(); it != gifs.end();) {
+      bool open = std::any_of(messages.begin(), messages.end(), [&](const Message &m) { return m.id == it->first; });
+      it = open ? std::next(it) : gifs.erase(it);
+    }
+    size_t ready = 0;
+    int held = 0;
+    std::string missing, link;
+    for (; ready < messages.size(); ready++) {
+      Message &m = messages[ready];
+      if (m.link.empty()) continue;
+      Loading &l = gifs[m.id];
+      if (!l.gif && l.tries < 2) {
+        if (held < MAX_GIFS) { missing = m.id; link = m.link; }
+        break;
+      }
+      if (l.gif) held++;
+      m.gif = l.gif;
+    }
+    messages.resize(ready);
+    {
+      Guard g;
+      if (shared.me != me) continue;     // Benutzer inzwischen gewechselt
+      shared.messages.swap(messages);
+      shared.messagesFresh = true;
+    }
+    if (historyDue || millis() - lastHistory >= HISTORY_MS) {
+      code = chatRequest(http, client, String("select=id,text,author,created_at&or=(seen.eq.true,author.eq.") + me.c_str() +
+                         ")&order=created_at.desc&limit=30", nullptr, &reply);
+      std::vector<Message> history;
+      if (code == 200 && parseMessages(reply.c_str(), history)) {
+        historyDue = false;
+        lastHistory = millis();
+        Guard g;
+        if (shared.me != me) continue;
+        shared.history.swap(history);
+        shared.historyFresh = true;
+      }
+    }
+    if (!missing.empty()) {
+      client.stop();                     // Speicher fuer die Verbindung zu Tenor
+      Loading &l = gifs[missing];
+      l.tries++;
+      l.gif = fetchGif(link);
+      wait = 0;
+    }
+  }
+}
+
 // ---------- loop() ----------
+
+static std::set<std::string> confirmed;   // am Knob bestaetigt, auch wenn Supabase es noch nicht weiss
 
 static std::string clockText(time_t t, const char *format) {
   if (t < 1700000000) return "";   // Uhr noch nicht gestellt
@@ -315,12 +537,44 @@ bool netPoll() {
   }
   for (Loaded &p : shared.photos) { photoSet(p.url, p.pixels); redraw = true; }
   shared.photos.clear();
+  if (shared.messagesFresh) {
+    shared.messagesFresh = false;
+    std::vector<Message> next;
+    for (Message &m : shared.messages) if (!confirmed.count(m.id)) next.push_back(m);
+    bool same = std::equal(next.begin(), next.end(), model.messages.begin(), model.messages.end(),
+                           [](const Message &a, const Message &b) { return a.id == b.id && a.text == b.text && a.gif == b.gif; });
+    if (!same) { model.messages.swap(next); redraw = true; }
+  }
+  if (shared.historyFresh) {
+    shared.historyFresh = false;
+    bool same = std::equal(shared.history.begin(), shared.history.end(), model.history.begin(), model.history.end(),
+                           [](const Message &a, const Message &b) { return a.id == b.id && a.text == b.text; });
+    if (!same) model.history.swap(shared.history);
+    // GIFs geloeschter Nachrichten freigeben
+    model.views.erase(std::remove_if(model.views.begin(), model.views.end(), [](const GifView &v) {
+      return v.loaded && std::none_of(model.history.begin(), model.history.end(), [&](const Message &m) { return m.id == v.id; });
+    }), model.views.end());
+    if (!same || !model.historyLoaded) redraw = true;
+    model.historyLoaded = true;
+  }
+  if (!shared.gifId.empty()) {
+    gifKeep(shared.gifId, shared.gif, true);
+    redraw = true;
+    shared.gifId.clear();
+    shared.gif.reset();
+  }
   model.updated = clockText(shared.updated, "%H:%M");
   // Ohne Datum waere der naechste Termin falsch, deshalb erst mit gestellter Uhr zeigen
   NetState net = shared.portal ? NET_SETUP : shared.everLoaded && !today.empty() ? NET_OK : shared.failed ? NET_OFFLINE : NET_LOADING;
   if (net != model.net || shared.online != model.online) redraw = true;
   model.net = net;
   model.online = shared.online;
+  const Message *next = net == NET_OK && shared.wantId.empty() ? gifPreload() : nullptr;
+  if (next) {
+    shared.wantId = next->id;
+    shared.wantLink = next->link;
+    gifKeep(next->id, nullptr, false);
+  }
   return redraw;
 }
 
@@ -331,6 +585,30 @@ void netSetDone(const std::string &id, bool done) {
   shared.changes.push_back({id, done});
 }
 
+void netSeen(const std::string &id) {
+  for (char c : id) if (!isalnum(c) && c != '-') return;
+  confirmed.insert(id);
+  Guard g;
+  shared.seen.push_back(id);
+}
+
+void netLoadGif(const std::string &id, const std::string &link) {
+  // Beim Weiterblaettern zaehlt nur noch der neueste Wunsch
+  model.views.erase(std::remove_if(model.views.begin(), model.views.end(), [](const GifView &v) { return !v.loaded; }), model.views.end());
+  gifKeep(id, nullptr, false);
+  Guard g;
+  shared.wantId = id;
+  shared.wantLink = link;
+}
+
+#ifdef USER_PIN
+bool pinNeeded() { return true; }
+bool pinCorrect(const std::string &pin) { return pin == USER_PIN; }
+#else
+bool pinNeeded() { return false; }
+bool pinCorrect(const std::string &) { return true; }
+#endif
+
 static Preferences prefs;
 
 void settingsSave() {
@@ -339,14 +617,32 @@ void settingsSave() {
   prefs.putInt("interval", settings.interval);
   Guard g;
   shared.interval = settings.interval * 1000;
+  if (shared.me != settings.me) {
+    shared.me = settings.me;
+    shared.messagesFresh = false;
+    model.messages.clear();
+    shared.historyFresh = false;
+    model.history.clear();
+    model.historyLoaded = false;
+    model.views.clear();
+  }
 }
 
+// TLS braucht je Verbindung rund 40 KB. Zwei zugleich passen nicht in den internen Speicher, deshalb ins PSRAM
+static void *tlsAlloc(size_t n, size_t size) { return heap_caps_calloc_prefer(n, size, 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT); }
+
 void netBegin() {
+  mbedtls_platform_set_calloc_free(tlsAlloc, heap_caps_free);
   lock = xSemaphoreCreateMutex();
   prefs.begin("liste");
   settings.me = prefs.getString("me", "").c_str();
   settings.brightness = constrain(prefs.getInt("bright", 80), 5, 100);
   settings.interval = constrain(prefs.getInt("interval", 30), 15, 60);
   shared.interval = settings.interval * 1000;
+  shared.me = settings.me;
+  // Zwei TLS-Verbindungen, die zugleich aufgebaut werden, belegen Kern 0 laenger als die ueblichen 5 s
+  esp_task_wdt_config_t watchdog = {.timeout_ms = 30000, .idle_core_mask = 1, .trigger_panic = true};
+  esp_task_wdt_reconfigure(&watchdog);
+  xTaskCreatePinnedToCore(chatTask, "chat", 16384, nullptr, 1, nullptr, 0);
   xTaskCreatePinnedToCore(netTask, "net", 16384, nullptr, 1, nullptr, 0);
 }

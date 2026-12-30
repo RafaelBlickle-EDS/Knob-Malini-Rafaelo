@@ -28,6 +28,12 @@ void demoFill() {
   model.updated = "14:32";
   model.net = NET_OK;
   model.online = true;
+  auto say = [](const char *id, const char *author, const char *text, int at, const char *link = "") {
+    Message m; m.id = id; m.author = author; m.text = text; m.at = at; m.link = link; model.history.push_back(m);
+  };
+  say("h1", "Rafael", "Ich denk an dich ❤️", 1798630000);
+  say("h2", "Malin", "Bringst du auf dem Heimweg bitte noch Brot, Käse und etwas Süßes mit? Ich koche heute Abend, um sieben ist alles fertig 🍕", 1798543000);
+  say("h3", "Rafael", "Für dich 😘", 1798400000, "https://tenor.com/x");
   add("🍕", "Pizza selber machen", "fun", "Malin", "2027-01-04", "19:30", "Zuhause", "Teig schon am Vorabend ansetzen. Büffelmozzarella nicht vergessen!");
   add("⛷", "Skiwochenende", "activity", "Rafael", "2027-01-22", "", "Allgäu", "Hütte ist angefragt.");
   model.entries.back().dueEnd = "2027-01-24";

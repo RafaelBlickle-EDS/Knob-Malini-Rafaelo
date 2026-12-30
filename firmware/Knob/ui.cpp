@@ -12,21 +12,32 @@
 #include <stdio.h>
 #include <string.h>
 
-enum Screen { HOME, LIST, DETAIL, CONFIRM, DONE, GALLERY, SETTINGS, USER, BRIGHT, INTERVAL, WIFI, STATUS, LEAVE };
+enum Screen { HOME, LIST, DETAIL, CONFIRM, DONE, GALLERY, SETTINGS, USER, BRIGHT, INTERVAL, WIFI, STATUS, LEAVE, CHAT, PIN };
 struct Row { const char *emoji, *name; Screen screen; };
-static const Row SECTIONS[] = {{"", "", HOME}, {"📋", "Geplant", LIST}, {"✨", "Erlebtes", LIST}, {"📸", "Galerie", GALLERY}, {"⚙", "Einstellungen", SETTINGS}};
+static const Row SECTIONS[] = {{"", "", HOME}, {"📋", "Ideen", LIST}, {"✨", "Erlebtes", LIST}, {"📸", "Galerie", GALLERY}, {"💌", "Nachrichten", CHAT}, {"⚙", "Einstellungen", SETTINGS}};
+static const int LAST_SECTION = 5;
 static const Row ROWS[] = {{"👤", "Benutzer", USER}, {"💡", "Helligkeit", BRIGHT}, {"🔄", "Aktualisierung", INTERVAL}, {"📶", "WLAN", WIFI}, {"ℹ", "Status", STATUS}};
 static const char *USERS[] = {"Rafael", "Malin", ""};
 static const int INTERVALS[] = {15, 30, 60};
 static const char *FILTERS[] = {"Alle", "Aktivitäten", "Orte", "Kleinkram"};
 static const char *KINDS[] = {"", "activity", "place", "fun"};
 static const char *VERSION = "0.2";
-static const bool CAN_MOVE = false;   // Verschieben zwischen Geplant und Erlebtes: abgeschaltet, der Knob schreibt nichts
+static const bool CAN_MOVE = false;   // Verschieben zwischen Ideen und Erlebtes: abgeschaltet, zu riskant
 
 static Screen screen = HOME, detailFrom = LIST, leaveFrom = LIST;
-static int section = 0, filter = 0, listPos = 0, photoPos = 0, rowPos = 0, userPos = 0, intervalPos = 0;   // listPos -1 = Filter
+static int section = 0, filter = 0, listPos = 0, photoPos = 0, rowPos = 0, userPos = 0, intervalPos = 0, chatPos = 0;   // listPos -1 = Filter
 static int choice = 0, direction = 0;
 static int leftTurns = 0;       // im Detail: Rastungen nach links, obwohl schon ganz oben
+static int mailPos = 0;
+static std::string pin;          // bisher eingegebene Ziffern
+static int pinDigit = 0;
+static bool pinWrong = false;
+static std::string mailId;       // angezeigte Nachricht
+static uint32_t mailSince = 0;   // seit wann sie zu sehen ist
+static int mailCount = 0;
+static bool mailRead = false;    // Umschlag geoeffnet
+static lv_timer_t *gifTimer;
+static lv_image_dsc_t gifImage;
 static std::string current;      // id des Eintrags im Detail
 static lv_obj_t *scroller;
 static lv_timer_t *doneTimer;
@@ -50,7 +61,7 @@ static void soonestFirst(std::vector<Entry *> &v) {
   });
 }
 
-// Geplant oder Erlebtes, je nach gewaehltem Bereich
+// Ideen oder Erlebtes, je nach gewaehltem Bereich
 static bool past() { return section == 2; }
 static std::vector<Entry *> listed() {
   std::vector<Entry *> v;
@@ -352,26 +363,224 @@ static void drawNext() {
     text(r, std::to_string(days), &font_b64, C_ACCENT);
     text(r, days == 1 ? "Tag" : "Tage", &font_b20, C_ACCENT);
   }
-  text(c, dateText(e->due) + (e->dueTime.empty() || hidden(*e) ? "" : " · " + e->dueTime), &font_m16, C_INK);
+  std::string when = rangeText(*e);
+  if (!e->dueTime.empty() && !hidden(*e)) when += (when == dateText(e->due) ? " · " : "\n") + e->dueTime;   // Zeitraum fuellt die Zeile
+  text(c, when, &font_m16, C_INK, 204, 2);
+}
+
+// Nachrichten des anderen liegen ueber dem Startbildschirm, bis sie bestaetigt sind
+static bool mailOpen() { return model.net == NET_OK && screen == HOME && !model.messages.empty(); }
+
+static const void *emojiImage(const lv_font_t *, uint32_t code, uint32_t, int32_t *y, void *) {
+  *y = -3;
+  for (int i = 0; i < EMOJI_COUNT; i++) if (EMOJIS[i].code == code) return EMOJIS[i].image;
+  return nullptr;
+}
+
+// font_b20, dazu Emojis als Bilder
+static const lv_font_t *mailFont() {
+  static lv_font_t font;
+  if (!font.line_height) {
+    font = font_b20;
+    lv_font_t *images = lv_imgfont_create(20, emojiImage, nullptr);
+    images->fallback = font_b20.fallback;
+    font.fallback = images;
+  }
+  return &font;
+}
+
+// Zeichen ohne Bild weglassen (Hautfarben, seltene Emojis), sonst stuenden Kaestchen da
+static std::string printable(const std::string &s) {
+  std::string out;
+  for (uint32_t i = 0; i < s.size();) {
+    uint32_t from = i, code = _lv_text_encoded_next(s.c_str(), &i);
+    lv_font_glyph_dsc_t g;
+    if (i <= from) break;
+    if (code == '\n' || (code >= ' ' && lv_font_get_glyph_dsc(mailFont(), &g, code, 0) && !g.is_placeholder)) out.append(s, from, i - from);
+  }
+  return out.find_first_not_of(" \n") == std::string::npos ? "(Emoji)" : out;
+}
+
+// Buntes fliegt aus der Mitte an den Rand
+static void confetti() {
+  static const char *CONFETTI[] = {"❤", "🎀", "✨", "❤", "🎈", "✨", "❤", "🎀"};
+  for (int i = 0; i < 8; i++) {
+    float a = (i * 45 + 22) * (float)M_PI / 180;
+    int x = lroundf(cosf(a) * 86), y = lroundf(sinf(a) * 86);
+    lv_obj_t *o = image(root(), icon(CONFETTI[i])->mid);
+    lv_obj_center(o);
+    animate(o, slide, x / 5, x, 700);
+    animate(o, rise, y / 5, y, 700);
+    if (screen != DONE) lv_obj_delete_delayed(o, 1800);
+  }
+}
+
+static void nextFrame(lv_timer_t *t) {
+  uint32_t start = lv_tick_get();
+  int ms = gifFrame();
+  if (ms < 0) { lv_timer_pause(t); return; }   // beschaedigt: letztes Bild bleibt stehen
+  gifImage.data = (const uint8_t *)gifPixels();
+  lv_obj_invalidate((lv_obj_t *)lv_timer_get_user_data(t));
+  int spent = (int)lv_tick_elaps(start);
+  lv_timer_set_period(t, LV_MAX(ms - spent, 5));
+}
+
+// Geschlossen, bis jemand drueckt
+static void drawEnvelope(Message &m, int count) {
+  lv_obj_t *c = column(10);
+  lv_obj_t *letter = image(c, icon("💌")->big);
+  text(c, "Nachricht von " + (m.author.empty() ? std::string("euch") : m.author), &font_b20, C_STRONG, 196, 2);
+  text(c, count == 1 ? std::string("Drücken zum Öffnen") : std::to_string(mailPos + 1) + " von " + std::to_string(count) + " neuen", &font_m16, C_ACCENT);
+  // Alle paar Sekunden kurz wackeln
+  lv_anim_t a;
+  lv_anim_init(&a);
+  lv_anim_set_var(&a, letter);
+  lv_anim_set_exec_cb(&a, [](void *o, int32_t v) { slide(o, v < 600 ? lroundf(sinf(v / 600.f * 6 * (float)M_PI) * 8) : 0); });
+  lv_anim_set_values(&a, 0, 3000);
+  lv_anim_set_duration(&a, 3000);
+  lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+  lv_anim_start(&a);
+  position(mailPos, count);
+}
+
+// GIF im ganzen Kreis, in Schleife
+static bool drawGif(Message &m, int count, const std::string &foot = "") {
+  if (!gifOpen(m.gif, lv_color_to_u16(C_BG)) || gifFrame() < 0) { gifClose(); return false; }
+  gifImage.header.magic = LV_IMAGE_HEADER_MAGIC;
+  gifImage.header.cf = LV_COLOR_FORMAT_RGB565;
+  gifImage.header.w = gifImage.header.h = 240;
+  gifImage.header.stride = 480;
+  gifImage.data_size = 240 * 240 * 2;
+  gifImage.data = (const uint8_t *)gifPixels();
+  lv_obj_t *o = image(root(), &gifImage);
+  lv_obj_center(o);
+  gifTimer = lv_timer_create(nextFrame, 50, o);
+  if (!m.text.empty()) {
+    lv_obj_t *band = box(root(), 240, 28);
+    at(band, foot.empty() ? 156 : 160);
+    lv_obj_set_style_bg_opa(band, 190, 0);
+    lv_obj_set_style_bg_color(band, C_BG, 0);
+    lv_obj_center(text(band, printable(m.text), mailFont(), C_STRONG, 196, 1));
+  }
+  if (foot.empty()) {
+    at(pill(root(), nullptr, "Schließen", true, C_MUTED), 194);
+    position(mailPos, count);
+  } else {                         // im Verlauf: von wem und wann
+    lv_obj_t *band = box(root(), 240, 24);
+    at(band, 188);
+    lv_obj_set_style_bg_opa(band, 190, 0);
+    lv_obj_set_style_bg_color(band, C_BG, 0);
+    lv_obj_center(text(band, foot, &font_m16, C_ACCENT, 176));
+    position(chatPos, count);
+  }
+  return true;
+}
+
+// Text mit Emojis, mittig oder bei Ueberlaenge scrollbar
+static void textArea(const std::string &s, int y, int height) {
+  scroller = flex(root(), 240, height, LV_FLEX_FLOW_COLUMN, 0);
+  at(scroller, y);
+  lv_obj_add_flag(scroller, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(scroller, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_flag(scroller, LV_OBJ_FLAG_EVENT_BUBBLE);
+  lv_obj_set_scroll_dir(scroller, LV_DIR_VER);
+  lv_obj_set_scrollbar_mode(scroller, LV_SCROLLBAR_MODE_OFF);
+  lv_obj_t *t = text(scroller, s, mailFont(), C_STRONG, 188, 1000);
+  lv_obj_update_layout(scroller);
+  if (lv_obj_get_height(t) > height) lv_obj_set_flex_align(scroller, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+}
+
+static void drawText(Message &m, int count) {
+  at(image(root(), icon("💌")->mid), 14);
+  at(text(root(), "Nachricht von " + (m.author.empty() ? std::string("euch") : m.author), &font_m16, C_ACCENT, 190), 50);
+  textArea(m.link.empty() ? printable(m.text) : m.text.empty() ? (gifIsPhoto(m.link) ? "Ein Foto, das sich nicht laden ließ" : "Ein GIF, das sich nicht laden ließ") : printable(m.text), 78, 104);
+  at(pill(root(), nullptr, "Schließen", true, C_MUTED), 192);
+  position(count > 1 ? mailPos : 0, count);
+}
+
+static void drawMail() {
+  int count = (int)model.messages.size();
+  mailPos = LV_CLAMP(0, mailPos, count - 1);
+  Message &m = model.messages[mailPos];
+  mailCount = count;
+  if (m.id != mailId) { mailId = m.id; mailSince = lv_tick_get(); mailRead = false; }
+  if (!mailRead) { drawEnvelope(m, count); return; }
+  if (m.gif && drawGif(m, count)) return;
+  drawText(m, count);
+}
+
+// ---------- Verlauf ----------
+
+static std::string timeText(time_t t, bool brief = false) {
+  char day[16], clock[8];
+  struct tm local = *localtime(&t);
+  strftime(day, sizeof day, "%Y-%m-%d", &local);
+  strftime(clock, sizeof clock, "%H:%M", &local);
+  std::string date = day == model.today ? "Heute" : dateText(day);
+  if (brief && day != model.today) return date.substr(date.find(' ') + 1);   // ohne Wochentag und Uhrzeit
+  return date + ", " + clock;
+}
+
+static void loadGif(lv_timer_t *) {
+  gifTimer = nullptr;              // einmaliger Timer, LVGL loescht ihn selbst
+  if (screen != CHAT || chatPos >= (int)model.history.size()) return;
+  netLoadGif(model.history[chatPos].id, model.history[chatPos].link);
+}
+
+// Eine Nachricht je Seite: Text ganz, GIFs spielen von selbst
+static void drawChat() {
+  int count = (int)model.history.size();
+  if (settings.me.empty()) { drawEmpty("💌", "Wer bist du?", "Wähle unter Einstellungen deinen Namen."); return; }
+  if (!count && !model.historyLoaded) { drawEmpty("💌", "Nachrichten", "Werden geladen ..."); return; }
+  if (!count) { drawEmpty("💌", "Noch keine Nachrichten", "Schreibt euch in der App."); return; }
+  chatPos = LV_CLAMP(0, chatPos, count - 1);
+  Message m = model.history[chatPos];
+  current = m.id;
+  bool failed = false;
+  if (!m.link.empty()) {
+    GifView *v = gifView(m.id);
+    if (v && v->gif) {
+      m.gif = v->gif;
+      gifKeep(m.id, m.gif, true);  // zuletzt benutzt
+      if (drawGif(m, count, m.author + " · " + timeText(m.at, true))) return;
+      failed = true;
+    } else if (v && v->loaded) failed = true;
+    else if (!v) {                 // erst beim Verweilen laden, nicht beim schnellen Durchdrehen
+      gifTimer = lv_timer_create(loadGif, 500, nullptr);
+      lv_timer_set_repeat_count(gifTimer, 1);
+    }
+  }
+  at(avatar(root(), m.author, 36), 14);
+  at(text(root(), timeText(m.at), &font_m16, C_ACCENT, 200), 54);
+  std::string body = printable(m.text);
+  if (!m.link.empty()) body = std::string(gifIsPhoto(m.link) ? "Foto" : "GIF") + (failed ? " ließ sich nicht laden" : " lädt ...") + (m.text.empty() ? "" : "\n" + body);
+  textArea(body, 80, 118);
+  enter(scroller);
+  position(chatPos, count);
 }
 
 static void drawHome() {
+  if (mailOpen()) { drawMail(); return; }
+
   if (section == 0) {
     drawNext();
   } else {
     char sub[48];
-    int n = section <= 2 ? 0 : (int)photos().size();
+    int n = section == 3 ? (int)photos().size() : 0;
     if (section <= 2) for (Entry &e : model.entries) n += e.done == past();
-    if (section == 1) snprintf(sub, sizeof sub, n == 1 ? "%d Idee" : "%d Ideen", n);
+    if (section == 1) snprintf(sub, sizeof sub, "%d offen", n);
     else if (section == 2) snprintf(sub, sizeof sub, n == 1 ? "%d Erlebnis" : "%d Erlebnisse", n);
     else if (section == 3) snprintf(sub, sizeof sub, n == 1 ? "%d Foto" : "%d Fotos", n);
+    else if (section == 4 && settings.me.empty()) snprintf(sub, sizeof sub, "Erst Benutzer wählen");
+    else if (section == 4 && model.history.empty()) snprintf(sub, sizeof sub, "Noch keine");
+    else if (section == 4) snprintf(sub, sizeof sub, "Zuletzt von %s", model.history[0].author == settings.me ? "dir" : model.history[0].author.c_str());
     else snprintf(sub, sizeof sub, "Eingeloggt als %s", settings.me.empty() ? "Neutral" : settings.me.c_str());
     lv_obj_t *c = column(8);
     image(c, icon(SECTIONS[section].emoji)->big);
     text(c, SECTIONS[section].name, &font_b26, C_STRONG);
     text(c, sub, &font_m16, C_MUTED);
   }
-  dots(section, 5, section ? 104 : 102);
+  dots(section, LAST_SECTION + 1, section ? 104 : 102);
 }
 
 static const Icon *listIcon(int i) { return entryIcon(*listed()[i]); }
@@ -396,12 +605,12 @@ static void drawList() {
     enter(c);
     text(c, hidden(e) ? teaser(e) : e.title, &font_b20, C_STRONG, 192, 2);
     bool dated = !e.due.empty();
-    text(c, dated ? (hidden(e) ? dateText(e.due) : rangeText(e)) : hidden(e) ? "Termin folgt" : "ohne Datum", &font_m16, dated ? C_ACCENT : C_MUTED, 196, 2);
+    text(c, dated ? rangeText(e) : hidden(e) ? "Termin folgt" : "ohne Datum", &font_m16, dated ? C_ACCENT : C_MUTED, 196, 2);
   } else {
     lv_obj_t *c = flex(root(), 240, 150, LV_FLEX_FLOW_COLUMN, 8);
     at(c, 30);
     image(c, icon("🌱")->big);
-    text(c, past() ? "Noch nichts erlebt" : "Noch nichts geplant", &font_b20, C_STRONG);
+    text(c, past() ? "Noch nichts erlebt" : "Noch keine Ideen", &font_b20, C_STRONG);
   }
   lv_obj_t *f = pill(root(), nullptr, std::string(FILTERS[filter]) + "  " + std::to_string(count), listPos < 0 || !count, C_MUTED);
   at(f, 190);
@@ -453,7 +662,7 @@ static void drawDetail() {
   lv_obj_set_style_bg_main_opa(fade, LV_OPA_TRANSP, 0);
   lv_obj_set_style_bg_grad_opa(fade, LV_OPA_COVER, 0);
   lv_obj_set_style_bg_grad_stop(fade, 95, 0);
-  lv_obj_align(pill(root(), nullptr, e->done ? "Zu Geplant" : LV_SYMBOL_OK "  Erlebt", true, C_INK), LV_ALIGN_BOTTOM_MID, 0, -16);
+  lv_obj_align(pill(root(), nullptr, e->done ? "Zu Ideen" : LV_SYMBOL_OK "  Erlebt", true, C_INK), LV_ALIGN_BOTTOM_MID, 0, -16);
 }
 
 static void removeDone(lv_timer_t *) {
@@ -465,15 +674,7 @@ static void removeDone(lv_timer_t *) {
 }
 
 static void drawDone() {
-  static const char *CONFETTI[] = {"❤", "🎀", "✨", "❤", "🎈", "✨", "❤", "🎀"};
-  for (int i = 0; i < 8; i++) {
-    float a = (i * 45 + 22) * (float)M_PI / 180;
-    int x = lroundf(cosf(a) * 86), y = lroundf(sinf(a) * 86);
-    lv_obj_t *o = image(root(), icon(CONFETTI[i])->mid);
-    lv_obj_center(o);
-    animate(o, slide, x / 5, x, 700);
-    animate(o, rise, y / 5, y, 700);
-  }
+  confetti();
   Entry *e = find(current);
   lv_obj_t *c = flex(root(), 240, 240, LV_FLEX_FLOW_COLUMN, 4);
   text(c, e && !e->done ? "Geplant!" : "Erlebt!", &font_b26, C_ACCENT);
@@ -498,7 +699,7 @@ static void drawGallery() {
   lv_obj_set_style_bg_grad_opa(shade, 235, 0);
   lv_obj_set_style_bg_grad_stop(shade, 170, 0);
   at(text(root(), p.entry->title, &font_b20, C_STRONG, 176, 1), 162);
-  at(text(root(), p.entry->due.empty() ? "ohne Datum" : dateText(p.entry->due), &font_m16, C_ACCENT), 188);
+  at(text(root(), p.entry->due.empty() ? "ohne Datum" : rangeText(*p.entry), &font_m16, C_ACCENT, 170), 188);
   if (v.size() <= 9) dots(photoPos, (int)v.size(), 106);
   else position(photoPos, (int)v.size());
 }
@@ -515,6 +716,21 @@ static void drawSettings() {
   text(c, ROWS[rowPos].name, &font_b26, C_STRONG);
   text(c, values[rowPos], &font_m16, C_ACCENT);
   position(rowPos, 5);
+}
+
+static void drawPin() {
+  at(text(root(), pinWrong ? "Falscher Code" : "Code eingeben", &font_b20, pinWrong ? C_ACCENT : C_STRONG), 46);
+  lv_obj_t *r = flex(root(), 240, 60, LV_FLEX_FLOW_ROW, 8);
+  at(r, 88);
+  for (int i = 0; i < 4; i++) {
+    bool now = i == (int)pin.size();
+    lv_obj_t *b = flex(r, 40, 56, LV_FLEX_FLOW_ROW, 0);
+    lv_obj_set_style_radius(b, 12, 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(b, now ? C_ACCENT : C_CHIP, 0);
+    text(b, now ? std::to_string(pinDigit) : i < (int)pin.size() ? "•" : "", &font_b26, now ? C_ACCENT_INK : C_INK);
+  }
+  at(text(root(), "Drehen, dann drücken", &font_m16, C_MUTED), 168);
 }
 
 static void drawUser() {
@@ -608,8 +824,11 @@ static void drawSetup() {
 
 static void render() {
   if (doneTimer) { lv_timer_delete(doneTimer); doneTimer = nullptr; }
+  if (gifTimer) { lv_timer_delete(gifTimer); gifTimer = nullptr; }
   scroller = nullptr;
   lv_obj_clean(root());
+  gifClose();
+  if (!mailOpen()) mailId.clear();
   if (model.net == NET_LOADING) { drawLoading(); return; }
   if (model.net == NET_OFFLINE) { drawOffline(); return; }
   if (model.net == NET_SETUP)   { drawSetup(); return; }
@@ -620,7 +839,7 @@ static void render() {
     case CONFIRM: {
       Entry *e = find(current);
       bool back = e && e->done;
-      dialog(back ? "📋" : "✨", back ? "Zurück zu Geplant?" : "Nach Erlebtes verschieben?", nullptr, "Verschieben");
+      dialog(back ? "📋" : "✨", back ? "Zurück zu Ideen?" : "Nach Erlebtes verschieben?", nullptr, "Verschieben");
       break;
     }
     case DONE:     drawDone(); break;
@@ -631,6 +850,8 @@ static void render() {
     case INTERVAL: drawInterval(); break;
     case WIFI:     dialog("📶", "WLAN neu einrichten?", "Danach per Handy verbinden.", "Einrichten"); break;
     case STATUS:   drawStatus(); break;
+    case CHAT:     drawChat(); break;
+    case PIN:      drawPin(); break;
     case LEAVE:    dialog("❤", leaveFrom == DETAIL ? "Eintrag schließen?" : "Zurück zur Übersicht?", nullptr, "Ja"); break;
   }
 }
@@ -642,7 +863,16 @@ static bool move(int &value, int step, int low, int high) {
   return true;
 }
 
-static void go(Screen next) { screen = next; choice = 0; render(); }
+static void go(Screen next) {
+  if (next == HOME)                        // Gescheiterte spaeter noch einmal versuchen
+    model.views.erase(std::remove_if(model.views.begin(), model.views.end(), [](const GifView &v) { return v.loaded && !v.gif; }), model.views.end());
+  screen = next;
+  choice = 0;
+  render();
+}
+
+// Wohin es aus einem Bildschirm zurueckgeht
+static Screen parent(Screen s) { return s == DETAIL ? detailFrom : HOME; }
 
 static void askLeave() {
   leaveFrom = screen;
@@ -651,13 +881,16 @@ static void askLeave() {
 }
 
 static void turn(int step) {
+  static uint32_t leftAt = 0;
+  if (leftAt && lv_tick_elaps(leftAt) < 400) { leftAt = lv_tick_get(); return; }   // Schwung vom Zurueckdrehen nicht weitergeben
+  leftAt = 0;
   direction = step;
   bool changed = false;
   switch (screen) {
-    case HOME:     changed = move(section, step, 0, 4); break;
+    case HOME:     changed = move(section, step, 0, LAST_SECTION); break;
     case LIST:     changed = move(listPos, step, -1, LV_MAX((int)listed().size() - 1, 0)); break;
     case DETAIL:
-      leftTurns = step < 0 && scroller && lv_obj_get_scroll_top(scroller) <= 0 ? leftTurns + 1 : 0;
+      leftTurns = step < 0 && (!scroller || lv_obj_get_scroll_top(scroller) <= 0) ? leftTurns + 1 : 0;
       if (leftTurns >= 3) { askLeave(); return; }
       if (scroller) {
         int room = step > 0 ? lv_obj_get_scroll_bottom(scroller) : lv_obj_get_scroll_top(scroller);
@@ -666,18 +899,59 @@ static void turn(int step) {
       return;
     case LEAVE:
       if (step > 0 && choice) { direction = 0; go(leaveFrom); return; }   // über „Abbrechen“ hinaus gedreht: ohne Tippen zurück
+      if (step < 0 && !choice) {             // weiter nach links: gilt als „Ja“, zwei Rastungen gegen Versehen
+        if (++leftTurns < 2) return;
+        leftTurns = 0;
+        direction = 0;
+        leftAt = lv_tick_get();
+        go(parent(leaveFrom));
+        return;
+      }
+      leftTurns = 0;
       [[fallthrough]];
     case CONFIRM:
     case WIFI:     changed = move(choice, step, 0, 1); direction = 0; break;
     case GALLERY:  changed = move(photoPos, step, 0, LV_MAX((int)photos().size() - 1, 0)); break;
+    case CHAT:                               // langen Text erst scrollen, dann weiterblaettern
+      if (scroller) {
+        int room = step > 0 ? lv_obj_get_scroll_bottom(scroller) : lv_obj_get_scroll_top(scroller);
+        if (room > 0) { lv_obj_scroll_by(scroller, 0, -step * LV_MIN(room, 48), LV_ANIM_ON); return; }
+      }
+      changed = move(chatPos, step, 0, LV_MAX((int)model.history.size() - 1, 0)); break;
     case SETTINGS: changed = move(rowPos, step, 0, 4); break;
+    case PIN:      pinDigit = (pinDigit + step + 10) % 10; pinWrong = false; changed = true; break;
     case USER:     changed = move(userPos, step, 0, 2); break;
     case BRIGHT:   changed = move(settings.brightness, step * 5, 5, 100); boardSetBrightness(settings.brightness); break;
     case INTERVAL: changed = move(intervalPos, step, 0, 2); break;
     default: break;
   }
   if (changed) render();
-  else if (step < 0 && (screen == LIST || screen == GALLERY || screen == SETTINGS)) askLeave();   // am Anfang weiter nach links gedreht
+  else if (step < 0 && (screen == LIST || screen == GALLERY || screen == SETTINGS || screen == CHAT)) askLeave();   // am Anfang weiter nach links gedreht
+}
+
+// Offen: langen Text scrollen. Geschlossen: zum naechsten Umschlag
+static void turnMail(int step) {
+  direction = step;
+  int room = !scroller ? 0 : step > 0 ? lv_obj_get_scroll_bottom(scroller) : lv_obj_get_scroll_top(scroller);
+  if (room > 0) lv_obj_scroll_by(scroller, 0, -step * LV_MIN(room, 48), LV_ANIM_ON);
+  else if (!mailRead && move(mailPos, step, 0, (int)model.messages.size() - 1)) render();
+}
+
+// Erster Druck oeffnet, der zweite bestaetigt nur diese Nachricht
+static void pressMail() {
+  if (lv_tick_elaps(mailSince) < 600) return;   // eben erst erschienen, der Druck galt noch dem Bild davor
+  direction = 0;
+  if (!mailRead) {
+    mailRead = true;
+    mailSince = lv_tick_get();
+    render();
+    if (model.messages[mailPos].gif) { confetti(); ringFirework(); }
+    return;
+  }
+  if (model.messages[mailPos].gif) gifKeep(model.messages[mailPos].id, model.messages[mailPos].gif, true);   // gleich fuer den Verlauf
+  netSeen(model.messages[mailPos].id);
+  model.messages.erase(model.messages.begin() + mailPos);
+  render();
 }
 
 static void openDetail(Entry *e, Screen from) {
@@ -692,7 +966,7 @@ static void press() {
   direction = 0;
   switch (screen) {
     case HOME:
-      if (section) { listPos = photoPos = rowPos = 0; go(SECTIONS[section].screen); }
+      if (section) { listPos = photoPos = rowPos = chatPos = 0; current.clear(); go(SECTIONS[section].screen); }
       else if (Entry *e = nextDue()) openDetail(e, HOME);
       break;
     case LIST: {
@@ -701,6 +975,9 @@ static void press() {
       else openDetail(v[listPos], LIST);
       break;
     }
+    case CHAT:
+      go(HOME);
+      break;
     case DETAIL:   go(CAN_MOVE ? CONFIRM : detailFrom); break;
     case CONFIRM:
       if (choice) { go(DETAIL); break; }
@@ -720,7 +997,20 @@ static void press() {
         if (settings.me == USERS[i]) userPos = i;
         if (settings.interval == INTERVALS[i]) intervalPos = i;
       }
-      go(ROWS[rowPos].screen);
+      pin.clear();
+      pinDigit = 0;
+      pinWrong = false;
+      go(ROWS[rowPos].screen == USER && pinNeeded() ? PIN : ROWS[rowPos].screen);
+      break;
+    case PIN:
+      pin += (char)('0' + pinDigit);
+      pinDigit = 0;
+      if (pin.size() == 4) {
+        pinWrong = !pinCorrect(pin);
+        pin.clear();
+        if (!pinWrong) { go(USER); break; }
+      }
+      render();
       break;
     case USER:     settings.me = USERS[userPos]; settingsSave(); go(SETTINGS); break;
     case INTERVAL: settings.interval = INTERVALS[intervalPos]; settingsSave(); go(SETTINGS); break;
@@ -730,7 +1020,7 @@ static void press() {
       break;
     case BRIGHT:   settingsSave(); go(SETTINGS); break;
     case STATUS:   go(SETTINGS); break;
-    case LEAVE:    go(choice ? leaveFrom : leaveFrom == DETAIL ? detailFrom : HOME); break;
+    case LEAVE:    go(choice ? leaveFrom : parent(leaveFrom)); break;
   }
 }
 
@@ -738,8 +1028,8 @@ static void back() {
   direction = 0;
   switch (screen) {
     case HOME:     section = 0; render(); break;
-    case LIST: case GALLERY: case SETTINGS: go(HOME); break;
-    case LEAVE:    go(leaveFrom == DETAIL ? detailFrom : HOME); break;
+    case LIST: case GALLERY: case SETTINGS: case CHAT: go(HOME); break;
+    case LEAVE:    go(parent(leaveFrom)); break;
     case DETAIL:   case DONE: go(detailFrom); break;
     case CONFIRM:  go(DETAIL); break;
     case BRIGHT:   settingsSave(); go(SETTINGS); break;
@@ -751,6 +1041,11 @@ void uiInput(InputEvent e) {
   if (model.net != NET_OK) {
     if (model.net == NET_OFFLINE && e == IN_PRESS) netPortal(true);
     else if (model.net == NET_SETUP && e == IN_BACK) netPortal(false);
+    return;
+  }
+  if (mailOpen()) {   // bleibt stehen, bis bestaetigt
+    if (e == IN_LEFT || e == IN_RIGHT) turnMail(e == IN_LEFT ? -1 : 1);
+    else if (e == IN_PRESS || e == IN_EXT_SHORT) pressMail();
     return;
   }
   switch (e) {
@@ -776,6 +1071,7 @@ static void updateRing(lv_timer_t *) {
   s.setup = model.net == NET_SETUP;
   s.online = model.online;
   s.gallery = model.net == NET_OK && screen == GALLERY;
+  s.mail = model.net == NET_OK && !model.messages.empty();
   s.dueToday = model.net == NET_OK && dueToday();
   ringTick(s);
 }
@@ -795,10 +1091,21 @@ static void checkNew() {
 void uiRefresh() {
   checkNew();
   if (screen == DONE && model.net == NET_OK) return;   // Animation nicht stoeren, danach wird ohnehin gezeichnet
+  // Nachricht unveraendert: stehen lassen, sonst finge das GIF bei jedem geladenen Foto von vorn an
+  if (mailOpen() && !mailId.empty() && mailCount == (int)model.messages.size() && mailPos < mailCount && model.messages[mailPos].id == mailId) return;
+  if (model.net == NET_OK && screen == CHAT && !current.empty()) {
+    for (size_t i = 0; i < model.history.size(); i++) if (model.history[i].id == current) {
+      bool playing = gifPixels() && chatPos == (int)i;
+      chatPos = (int)i;            // neue Nachrichten schieben die gezeigte nach hinten
+      if (playing) return;
+      break;
+    }
+  }
   int y = scroller ? lv_obj_get_scroll_y(scroller) : 0;
+  std::string mail = mailId;
   direction = 0;
   render();
-  if (scroller && y) { lv_obj_update_layout(scroller); lv_obj_scroll_to_y(scroller, y, LV_ANIM_OFF); }
+  if (scroller && y && mail == mailId) { lv_obj_update_layout(scroller); lv_obj_scroll_to_y(scroller, y, LV_ANIM_OFF); }
 }
 
 static void onTap(lv_event_t *) { uiInput(IN_PRESS); }

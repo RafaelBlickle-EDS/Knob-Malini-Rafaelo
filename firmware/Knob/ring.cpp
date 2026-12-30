@@ -65,6 +65,7 @@ void ringTick(const RingScene &s) {
   } else {
     if (s.setup) color = scale(0x0050ff, 0.08f + 0.6f * breathe(now, 3000));
     else if (success) color = scale(0x00ff40, 1 - (float)(now - successAt) / SUCCESS_MS);
+    else if (s.mail) color = scale(0x00ff40, 0.05f + 0.7f * breathe(now, 1800));
     else if (flash) color = scale(flashColor, breathe(now - flashAt, FLASH_MS / 3));
 
     else if (s.dueToday && !s.gallery) color = scale(0xff3080, 0.4f * breathe(now, 4000));
