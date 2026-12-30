@@ -7,7 +7,7 @@ Der Knob zeigt Einträge, nächsten Termin und Fotos aus derselben Supabase-Date
 
 | Pfad | Zweck |
 |---|---|
-| `firmware/Knob/` | Firmware: `Knob.ino`, `board.*` (Treiber), `ui.cpp` (alle Bildschirme), `model.*` (Daten), `net.*` (WLAN, Supabase, Fotos), `photo.*` (JPEG verkleinern), `theme.h` (Farben), `icons.c` und `font_*.c` (erzeugt) |
+| `firmware/Knob/` | Firmware: `Knob.ino`, `board.*` (Treiber), `ui.cpp` (alle Bildschirme), `model.*` (Daten), `net.*` (WLAN, Supabase, Fotos), `photo.*` (JPEG verkleinern), `ring.*` (Lichteffekte), `theme.h` (Farben), `icons.c` und `font_*.c` (erzeugt) |
 | `doc/hardware.md` | Pins, Steckerbelegung, Stromversorgung, Stolperfallen |
 | `doc/schaltplan-elecrow-v1.0.pdf` | Schaltplan des Herstellers |
 | `setup/lv_conf.h` | LVGL-Einstellungen, gehört neben den Ordner der Bibliothek `lvgl` |
@@ -22,7 +22,7 @@ Die Oberfläche kennt nur `board.h`:
 - `boardInit()` startet alles, auch LVGL. Danach können LVGL-Objekte angelegt werden.
 - `boardPoll()` in `loop()` abfragen, bis `IN_NONE` kommt. Drehen und Drücken laufen über Interrupt bzw. einen eigenen Task und gehen auch beim Zeichnen nicht verloren.
 - Touch kommt über normale LVGL-Events. Langes Berühren wird zu `IN_BACK`.
-- `boardRing(0xRRGGBB)` setzt alle fünf LEDs am Rand, `boardSetBrightness(0..100)` das Display.
+- `boardRing(farben)` setzt die fünf LEDs am Rand einzeln, `boardSetBrightness(0..100)` das Display. Die Lichteffekte stehen in `ring.cpp`.
 
 LVGL ist nicht threadsicher: nur aus `loop()` aufrufen. Netzwerk gehört in einen eigenen Task, der nur Daten bereitstellt (`net.cpp`, Übergabe in `netPoll()`).
 
@@ -54,12 +54,16 @@ Kein Port sichtbar oder Upload scheitert: BOOT halten, RESET kurz drücken, BOOT
 
 ## Stand
 
-- Noch nicht auf ein Gerät geflasht. Bildschirme, JSON und Foto-Verkleinerung sind am Rechner geprüft, auch mit echten Daten.
-- Nicht geprüft: WLAN-Einrichtung, Laden und Abhaken (PATCH) am Gerät, Ladezeit der Fotos, Speicherbedarf im Betrieb.
+- Läuft auf dem Gerät: WLAN-Einrichtung, Verbindung zu Supabase und Laden der Fotos (2,8 MB: 12,5 s laden, 1,6 s entpacken).
+- Verschieben (Abhaken) ist auf Wunsch abgeschaltet: `CAN_MOVE` in `ui.cpp`. Der Knob schreibt nichts in die Datenbank.
+- Nicht geprüft: Speicherbedarf im Dauerbetrieb.
+- Geheime Einträge des anderen heißen „Geheim“. Das Datum ist immer sichtbar, das Emoji nur mit `reveal_emoji`, der Ort nur mit `reveal_loc` (Häkchen in der App).
+- Das Einrichtungs-WLAN ist auf Wunsch offen, ohne Passwort.
+- Serielle Ausgabe unter Windows mit DTR und RTS aus lesen. Sonst startet der Knob neu oder bleibt schwarz stehen.
 - Supabase verkleinert keine Bilder (Tarif, HTTP 403). Der Knob lädt die Originale (bis 5 MB, höchstens 24 Fotos) und verkleinert sie selbst.
 - Nicht am Gerät geprüft: externer Taster an GPIO 44 (laut Schaltplan richtig), I2C-Stecker, GPIO 4 und 12.
 
-Bedienung: Drehen blättert, Drücken wählt, langes Drücken führt zurück. Filter in „Geplant": vor den ersten Eintrag drehen, dann drücken.
+Bedienung: Drehen blättert, Drücken wählt, quer wischen oder langes Drücken führt zurück. Am Listenanfang (im Eintrag: ganz oben, drei Rastungen) weiter nach links drehen fragt, ob man zurück will. Zwei Rastungen nach rechts brechen die Rückfrage ohne Drücken ab. Filter in „Geplant": vor den ersten Eintrag drehen, dann drücken.
 
 ## Regeln
 

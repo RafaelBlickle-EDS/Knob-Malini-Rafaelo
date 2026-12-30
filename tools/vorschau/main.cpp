@@ -15,7 +15,7 @@ static uint32_t now = 0;
 static std::string out;
 
 void boardSetBrightness(int) {}
-void boardRing(uint32_t) {}
+void boardRing(const uint32_t *) {}
 void netPortal(bool on) { model.net = on ? NET_SETUP : NET_OFFLINE; uiRefresh(); }
 void netSetDone(const std::string &, bool) {}   // die Vorschau schreibt nie in die Datenbank
 void settingsSave() {}
@@ -57,7 +57,7 @@ static int live(const std::string &dir, const char *today) {
   uiRefresh();
   shot("live_home"); keys("R"); shot("live_geplant"); keys("P");
   for (int i = 1; i <= 7; i++) { shot(("live_liste" + std::to_string(i)).c_str()); keys("R"); }
-  keys("BRP");
+  keys("BRRP");
   for (int i = 1; i <= n; i++) { shot(("live_foto" + std::to_string(i)).c_str()); keys("R"); }
   keys("P"); shot("live_detail"); keys("RRRRRRRRRRRR"); shot("live_detail2");
   return 0;
@@ -74,14 +74,15 @@ int main(int argc, char **argv) {
   uiInit();
   if (argc > 3) return live(argv[2], argv[3]);
   shot("home1");
-  keys("R"); shot("home2"); keys("R"); shot("home3"); keys("R"); shot("home4");
+  keys("R"); shot("home2"); keys("R"); shot("home3"); keys("R"); shot("home4"); keys("R"); shot("home5");
   home(); keys("RP"); shot("liste1"); keys("R"); shot("liste2"); keys("R"); shot("liste3"); keys("RR"); shot("liste4");
   keys("LLLLL"); shot("filter1"); keys("PP"); shot("filter2"); keys("PP");
   home(); keys("P"); shot("detail1"); keys("RRRRR"); shot("detail2"); keys("P"); shot("dialog");
   keys("P"); shot("erlebt"); run(2500);
   home(); keys("RPRPRRRRRRRR"); shot("detail3");
-  home(); keys("RRP"); shot("galerie1"); keys("R"); shot("galerie2"); keys("R"); shot("galerie3");
-  home(); keys("RRRP"); shot("einst1"); keys("P"); shot("benutzer1"); keys("R"); shot("benutzer2"); keys("BRP"); shot("hell");
+  home(); keys("RRP"); shot("erlebtes");
+  home(); keys("RRRP"); shot("galerie1"); keys("R"); shot("galerie2"); keys("R"); shot("galerie3");
+  home(); keys("RRRRP"); shot("einst1"); keys("P"); shot("benutzer1"); keys("R"); shot("benutzer2"); keys("BRP"); shot("hell");
   keys("BRP"); shot("intervall"); keys("BRP"); shot("wlan"); keys("BRP"); shot("status");
   home(); model.net = NET_LOADING; uiRefresh(); shot("laden");
   model.net = NET_OFFLINE; uiRefresh(); shot("offline"); keys("P"); shot("setup");

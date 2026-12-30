@@ -13,14 +13,15 @@ static const int PIN_BACKLIGHT = 46;
 static const int PIN_SDA = 6, PIN_SCL = 7, PIN_TOUCH_RST = 13;
 static const uint8_t TOUCH_ADDR = 0x15;              // CST816D
 static const int PIN_ENC_A = 45, PIN_ENC_B = 42, PIN_ENC_SWITCH = 41;
-static const int PIN_RING_LED = 48, RING_LEDS = 5;
+static const int PIN_RING_LED = 48;
 static const int PIN_EXT_BUTTON = 44;                // externer Taster: UART-Stecker Pin 1 gegen Pin 4 (GND)
-static const uint32_t LONG_PRESS_MS = 600;
+static const uint32_t LONG_PRESS_MS = 400;
 
 static Arduino_DataBus *bus = new Arduino_ESP32SPI(PIN_LCD_DC, PIN_LCD_CS, PIN_LCD_SCK, PIN_LCD_MOSI, GFX_NOT_DEFINED);
 static Arduino_GFX *gfx = new Arduino_GC9A01(bus, PIN_LCD_RST, 0, true);
 static bool displayStart() {
   if (!gfx->begin(80000000)) return false;
+  gfx->fillScreen(0x0000);
   gfx->fillScreen(0x0000);
   return true;
 }
@@ -60,10 +61,11 @@ static void readTouch(lv_indev_t *indev, lv_indev_data_t *data) {
 }
 
 // Fuenf WS2812 am Rand, gedimmt
-void boardRing(uint32_t rgb) {
+void boardRing(const uint32_t *rgb) {
   static rmt_data_t bits[RING_LEDS * 24];
-  uint32_t grb = ((rgb >> 8 & 255) / 8) << 16 | ((rgb >> 16 & 255) / 8) << 8 | (rgb & 255) / 8;
   for (int i = 0; i < RING_LEDS * 24; i++) {
+    uint32_t c = rgb[i / 24];
+    uint32_t grb = ((c >> 8 & 255) / 4) << 16 | ((c >> 16 & 255) / 4) << 8 | (c & 255) / 4;
     bool one = grb >> (23 - i % 24) & 1;
     bits[i].level0 = 1; bits[i].duration0 = one ? 8 : 4;
     bits[i].level1 = 0; bits[i].duration1 = one ? 4 : 8;
@@ -71,18 +73,21 @@ void boardRing(uint32_t rgb) {
   rmtWrite(PIN_RING_LED, bits, RING_LEDS * 24, RMT_WAIT_FOR_EVER);
 }
 
-// Drehring: jede Flanke per Interrupt zaehlen, damit nichts verloren geht
-static const int STEPS_PER_DETENT = 4;
+// Drehring: genau ein Schritt, sobald er wieder in der Raststellung steht. Vier Flanken je Rastung,
+// zwei genuegen fuer die Richtung, falls beim Prellen welche verloren gehen.
+static uint8_t encoderRest, encoderLast;   // Rest: Pegel in der Raststellung, beim Start gelesen
+static uint8_t IRAM_ATTR encoderPins() { return digitalRead(PIN_ENC_A) << 1 | digitalRead(PIN_ENC_B); }
 static void IRAM_ATTR encoderISR() {
   static const int8_t STEP[16] = {0, -1, 1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 1, -1, 0};
-  static uint8_t last = 0;
   static int8_t count = 0;
-  uint8_t now = digitalRead(PIN_ENC_A) << 1 | digitalRead(PIN_ENC_B);
-  count += STEP[last << 2 | now];
-  last = now;
-  if (count > -STEPS_PER_DETENT && count < STEPS_PER_DETENT) return;
-  InputEvent e = count > 0 ? IN_RIGHT : IN_LEFT;
+  uint8_t now = encoderPins();
+  count += STEP[encoderLast << 2 | now];
+  encoderLast = now;
+  if (now != encoderRest) return;
+  int8_t moved = count;
   count = 0;
+  if (moved > -2 && moved < 2) return;   // nur gewackelt
+  InputEvent e = moved > 0 ? IN_RIGHT : IN_LEFT;
   xQueueSendFromISR(turns, &e, nullptr);
 }
 
@@ -119,7 +124,10 @@ void boardInit() {
   pinMode(PIN_POWER_LCD, OUTPUT); digitalWrite(PIN_POWER_LCD, HIGH);
   pinMode(PIN_POWER_EXT, OUTPUT); digitalWrite(PIN_POWER_EXT, HIGH);
   pinMode(PIN_POWER_LIGHT, OUTPUT); digitalWrite(PIN_POWER_LIGHT, LOW);
-  if (rmtInit(PIN_RING_LED, RMT_TX_MODE, RMT_MEM_NUM_BLOCKS_1, 10000000)) boardRing(0);
+  if (rmtInit(PIN_RING_LED, RMT_TX_MODE, RMT_MEM_NUM_BLOCKS_1, 10000000)) {
+    static const uint32_t OFF[RING_LEDS] = {};
+    boardRing(OFF);
+  }
 
   pinMode(PIN_TOUCH_RST, OUTPUT);
   digitalWrite(PIN_TOUCH_RST, LOW); delay(20);
@@ -155,6 +163,7 @@ void boardInit() {
   boardSetBrightness(80);
 
   turns = xQueueCreate(16, sizeof(InputEvent));
+  encoderRest = encoderLast = encoderPins();
   attachInterrupt(digitalPinToInterrupt(PIN_ENC_A), encoderISR, CHANGE);
   attachInterrupt(digitalPinToInterrupt(PIN_ENC_B), encoderISR, CHANGE);
   xTaskCreatePinnedToCore(buttonTask, "btn", 2048, nullptr, 3, nullptr, 0);

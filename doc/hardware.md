@@ -72,11 +72,11 @@ Touch lesen: ab Register `0x02` fünf Bytes: Anzahl Finger, X high (untere 4 Bit
 
 ## Stolperfallen
 
-- **Drehring:** vier Flanken je Rastung. Per Interrupt auf beiden Pins zählen, Abfragen in `loop()` verliert Schritte.
+- **Drehring:** vier Flanken je Rastung, einzelne gehen durch Prellen verloren. Deshalb zählt ein Schritt erst beim Einrasten. Per Interrupt auf beiden Pins lesen, Abfragen in `loop()` verliert Schritte.
 - **Druckknopf:** in eigenem Task abfragen, sonst gehen kurze Klicks beim Zeichnen verloren.
 - **Zeichenpuffer:** 40 Zeilen im internen Speicher, nicht im PSRAM. Große Bilder dagegen ins PSRAM.
 - **USB CDC On Boot** eingeschaltet lassen. Sonst belegt `Serial` GPIO 43 und 44, und der externe Taster stört.
-- **LEDs am Rand** sind sehr hell. `boardRing()` dimmt auf ein Achtel.
+- **LEDs am Rand** sind sehr hell. `boardRing()` dimmt auf ein Viertel.
 - **GPIO 0, 3, 45 und 46** bestimmen beim Einschalten den Startmodus. Nichts Zusätzliches anschließen.
 - **I2C extern:** `Wire` gehört dem Touch. Für den Stecker `Wire1.begin(38, 39)` verwenden.
 - **Rand:** Das Bild ist rund, in den Ecken ist nichts zu sehen. Text oben und unten schmal halten.

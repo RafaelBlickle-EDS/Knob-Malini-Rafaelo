@@ -3,25 +3,30 @@
 #include "ui.h"
 #include "model.h"
 #include "net.h"
+#include "ring.h"
 #include "assets.h"
 #include "theme.h"
+#include <algorithm>
 #include <math.h>
+#include <set>
 #include <stdio.h>
 #include <string.h>
 
-enum Screen { HOME, LIST, DETAIL, CONFIRM, DONE, GALLERY, SETTINGS, USER, BRIGHT, INTERVAL, WIFI, STATUS };
+enum Screen { HOME, LIST, DETAIL, CONFIRM, DONE, GALLERY, SETTINGS, USER, BRIGHT, INTERVAL, WIFI, STATUS, LEAVE };
 struct Row { const char *emoji, *name; Screen screen; };
-static const Row SECTIONS[] = {{"", "", HOME}, {"📋", "Geplant", LIST}, {"📸", "Galerie", GALLERY}, {"⚙", "Einstellungen", SETTINGS}};
+static const Row SECTIONS[] = {{"", "", HOME}, {"📋", "Geplant", LIST}, {"✨", "Erlebtes", LIST}, {"📸", "Galerie", GALLERY}, {"⚙", "Einstellungen", SETTINGS}};
 static const Row ROWS[] = {{"👤", "Benutzer", USER}, {"💡", "Helligkeit", BRIGHT}, {"🔄", "Aktualisierung", INTERVAL}, {"📶", "WLAN", WIFI}, {"ℹ", "Status", STATUS}};
 static const char *USERS[] = {"Rafael", "Malin", ""};
 static const int INTERVALS[] = {15, 30, 60};
 static const char *FILTERS[] = {"Alle", "Aktivitäten", "Orte", "Kleinkram"};
 static const char *KINDS[] = {"", "activity", "place", "fun"};
 static const char *VERSION = "0.2";
+static const bool CAN_MOVE = false;   // Verschieben zwischen Geplant und Erlebtes: abgeschaltet, der Knob schreibt nichts
 
-static Screen screen = HOME, detailFrom = LIST;
+static Screen screen = HOME, detailFrom = LIST, leaveFrom = LIST;
 static int section = 0, filter = 0, listPos = 0, photoPos = 0, rowPos = 0, userPos = 0, intervalPos = 0;   // listPos -1 = Filter
 static int choice = 0, direction = 0;
+static int leftTurns = 0;       // im Detail: Rastungen nach links, obwohl schon ganz oben
 static std::string current;      // id des Eintrags im Detail
 static lv_obj_t *scroller;
 static lv_timer_t *doneTimer;
@@ -31,20 +36,39 @@ static void render();
 // ---------- Daten ----------
 
 static bool hidden(const Entry &e) { return e.secret && !e.author.empty() && e.author != settings.me; }
+// Titel eines verdeckten Eintrags, mit Ort nur wenn in der App freigegeben
+static std::string teaser(const Entry &e) { return e.revealLoc && !e.location.empty() ? "Geheim\n" + e.location : "Geheim"; }
 
-static std::vector<Entry *> planned() {
+// Naechster Termin zuerst, dann verstrichene, dann ohne Datum (zuletzt Eingetragenes zuerst)
+static void soonestFirst(std::vector<Entry *> &v) {
+  auto group = [](Entry *e) { return e->due.empty() ? 2 : (e->dueEnd.empty() ? e->due : e->dueEnd) < model.today ? 1 : 0; };
+  std::reverse(v.begin(), v.end());   // geladen wird aelteste zuerst
+  std::stable_sort(v.begin(), v.end(), [&](Entry *a, Entry *b) {
+    int x = group(a), y = group(b);
+    if (x != y) return x < y;
+    return a->due != b->due ? a->due < b->due : a->dueTime < b->dueTime;
+  });
+}
+
+// Geplant oder Erlebtes, je nach gewaehltem Bereich
+static bool past() { return section == 2; }
+static std::vector<Entry *> listed() {
   std::vector<Entry *> v;
   for (Entry &e : model.entries)
     // Kategorie verdeckter Eintraege nicht verraten: nur unter "Alle"
-    if (!e.done && (!filter || (!hidden(e) && e.kind == KINDS[filter]))) v.push_back(&e);
+    if (e.done == past() && (!filter || (!hidden(e) && e.kind == KINDS[filter]))) v.push_back(&e);
+  if (past()) newestFirst(v);              // nach dem Datum des Erlebnisses
+  else soonestFirst(v);
   return v;
 }
 
 struct Shot { Entry *entry; Photo *photo; };
 static std::vector<Shot> photos() {
+  std::vector<Entry *> entries;
+  for (Entry &e : model.entries) if (!hidden(e)) entries.push_back(&e);
+  newestFirst(entries);
   std::vector<Shot> v;
-  for (Entry &e : model.entries)
-    if (!hidden(e)) for (auto &url : e.images) v.push_back({&e, &photo(url)});
+  for (Entry *e : entries) for (auto &url : e->images) v.push_back({e, &photo(url)});
   return v;
 }
 
@@ -105,7 +129,7 @@ static const Icon *icon(const std::string &emoji, const char *fallback = "🎀")
   const Icon *i = findIcon(emoji);
   return i ? i : findIcon(fallback);
 }
-static const Icon *entryIcon(const Entry &e) { return hidden(e) ? icon("🎁") : icon(e.emoji, kindEmoji(e.kind)); }
+static const Icon *entryIcon(const Entry &e) { return hidden(e) && !e.revealEmoji ? icon("🎁") : icon(e.emoji, hidden(e) ? "🎁" : kindEmoji(e.kind)); }
 
 // ---------- Bausteine ----------
 
@@ -320,7 +344,7 @@ static void drawNext() {
   lv_obj_t *c = column(3);
   lv_obj_set_height(c, 214);
   image(c, entryIcon(*e)->mid);
-  text(c, hidden(*e) ? "Geheim" : e->title, &font_b20, C_STRONG, 186, 2);
+  text(c, hidden(*e) ? teaser(*e) : e->title, &font_b20, C_STRONG, 186, 2);
   if (days == 0) {
     text(c, "Heute!", &font_b26, C_ACCENT);
   } else {
@@ -336,39 +360,48 @@ static void drawHome() {
     drawNext();
   } else {
     char sub[48];
-    int n = section == 1 ? 0 : (int)photos().size();
-    if (section == 1) for (Entry &e : model.entries) n += !e.done;
+    int n = section <= 2 ? 0 : (int)photos().size();
+    if (section <= 2) for (Entry &e : model.entries) n += e.done == past();
     if (section == 1) snprintf(sub, sizeof sub, n == 1 ? "%d Idee" : "%d Ideen", n);
-    else if (section == 2) snprintf(sub, sizeof sub, n == 1 ? "%d Foto" : "%d Fotos", n);
+    else if (section == 2) snprintf(sub, sizeof sub, n == 1 ? "%d Erlebnis" : "%d Erlebnisse", n);
+    else if (section == 3) snprintf(sub, sizeof sub, n == 1 ? "%d Foto" : "%d Fotos", n);
     else snprintf(sub, sizeof sub, "Eingeloggt als %s", settings.me.empty() ? "Neutral" : settings.me.c_str());
     lv_obj_t *c = column(8);
     image(c, icon(SECTIONS[section].emoji)->big);
     text(c, SECTIONS[section].name, &font_b26, C_STRONG);
     text(c, sub, &font_m16, C_MUTED);
   }
-  dots(section, 4, section ? 104 : 102);
+  dots(section, 5, section ? 104 : 102);
 }
 
-static const Icon *listIcon(int i) { return entryIcon(*planned()[i]); }
+static const Icon *listIcon(int i) { return entryIcon(*listed()[i]); }
 
 static void drawList() {
-  std::vector<Entry *> v = planned();
+  std::vector<Entry *> v = listed();
   int count = (int)v.size(), pos = LV_CLAMP(0, listPos, LV_MAX(count - 1, 0));
   if (listPos > pos) listPos = pos;
-  if (count) {
+  if (count && listPos < 0) {   // Filter-Stelle: eigener Text, sonst steht der erste Eintrag scheinbar doppelt da
+    wheel(-1, count, listIcon);
+    lv_obj_t *c = flex(root(), 240, 92, LV_FLEX_FLOW_COLUMN, 6);
+    at(c, 90);
+    enter(c);
+    text(c, "Filter", &font_b26, C_STRONG);
+    text(c, "Drücken zum Wechseln", &font_m16, C_MUTED);
+  } else if (count) {
     Entry &e = *v[pos];
     wheel(pos, count, listIcon);
     rim(150, 210, kindColor(e));   // Kategorie-Kante links, wie an den Karten der App
     lv_obj_t *c = flex(root(), 240, 92, LV_FLEX_FLOW_COLUMN, 6);
     at(c, 90);
     enter(c);
-    text(c, hidden(e) ? "Geheim" : e.title, &font_b20, C_STRONG, 192, 2);
-    text(c, !e.due.empty() ? (hidden(e) ? dateText(e.due) : rangeText(e)) : hidden(e) ? "Termin folgt" : "ohne Datum", &font_m16, e.due.empty() ? C_MUTED : C_ACCENT, 196, 2);
+    text(c, hidden(e) ? teaser(e) : e.title, &font_b20, C_STRONG, 192, 2);
+    bool dated = !e.due.empty();
+    text(c, dated ? (hidden(e) ? dateText(e.due) : rangeText(e)) : hidden(e) ? "Termin folgt" : "ohne Datum", &font_m16, dated ? C_ACCENT : C_MUTED, 196, 2);
   } else {
     lv_obj_t *c = flex(root(), 240, 150, LV_FLEX_FLOW_COLUMN, 8);
     at(c, 30);
     image(c, icon("🌱")->big);
-    text(c, "Noch nichts geplant", &font_b20, C_STRONG);
+    text(c, past() ? "Noch nichts erlebt" : "Noch nichts geplant", &font_b20, C_STRONG);
   }
   lv_obj_t *f = pill(root(), nullptr, std::string(FILTERS[filter]) + "  " + std::to_string(count), listPos < 0 || !count, C_MUTED);
   at(f, 190);
@@ -408,6 +441,8 @@ static void drawDetail() {
     picture(frame, photo(url));
   }
 
+  rim(150, 210, kindColor(*e));
+  if (!CAN_MOVE) return;
   // Aktion bleibt unten stehen, der Text laeuft dahinter aus
   lv_obj_t *fade = box(root(), 240, 92);
   lv_obj_align(fade, LV_ALIGN_BOTTOM_MID, 0, 0);
@@ -419,7 +454,6 @@ static void drawDetail() {
   lv_obj_set_style_bg_grad_opa(fade, LV_OPA_COVER, 0);
   lv_obj_set_style_bg_grad_stop(fade, 95, 0);
   lv_obj_align(pill(root(), nullptr, e->done ? "Zu Geplant" : LV_SYMBOL_OK "  Erlebt", true, C_INK), LV_ALIGN_BOTTOM_MID, 0, -16);
-  rim(150, 210, kindColor(*e));
 }
 
 static void removeDone(lv_timer_t *) {
@@ -562,13 +596,12 @@ static void drawSetup() {
   lv_qrcode_set_size(q, 100);
   lv_qrcode_set_dark_color(q, C_BG);
   lv_qrcode_set_light_color(q, lv_color_white());
-  std::string join = "WIFI:T:WPA;S:MalinRafael-Knob;P:" + model.setupCode + ";;";
-  lv_qrcode_update(q, join.c_str(), join.size());
+  static const char join[] = "WIFI:T:nopass;S:MalinRafael-Knob;;";
+  lv_qrcode_update(q, join, sizeof join - 1);
   lv_obj_set_style_border_width(q, 8, 0);
   lv_obj_set_style_border_color(q, lv_color_white(), 0);
   lv_obj_set_style_radius(q, 8, 0);
   text(c, "MalinRafael-Knob", &font_m16, C_ACCENT);
-  text(c, model.setupCode, &font_m16, C_INK);
 }
 
 // ---------- Ablauf ----------
@@ -577,7 +610,6 @@ static void render() {
   if (doneTimer) { lv_timer_delete(doneTimer); doneTimer = nullptr; }
   scroller = nullptr;
   lv_obj_clean(root());
-  boardRing(model.net == NET_OK && screen == DONE ? 0xE5327A : 0);
   if (model.net == NET_LOADING) { drawLoading(); return; }
   if (model.net == NET_OFFLINE) { drawOffline(); return; }
   if (model.net == NET_SETUP)   { drawSetup(); return; }
@@ -599,6 +631,7 @@ static void render() {
     case INTERVAL: drawInterval(); break;
     case WIFI:     dialog("📶", "WLAN neu einrichten?", "Danach per Handy verbinden.", "Einrichten"); break;
     case STATUS:   drawStatus(); break;
+    case LEAVE:    dialog("❤", leaveFrom == DETAIL ? "Eintrag schließen?" : "Zurück zur Übersicht?", nullptr, "Ja"); break;
   }
 }
 
@@ -609,18 +642,31 @@ static bool move(int &value, int step, int low, int high) {
   return true;
 }
 
+static void go(Screen next) { screen = next; choice = 0; render(); }
+
+static void askLeave() {
+  leaveFrom = screen;
+  direction = leftTurns = 0;
+  go(LEAVE);
+}
+
 static void turn(int step) {
   direction = step;
   bool changed = false;
   switch (screen) {
-    case HOME:     changed = move(section, step, 0, 3); break;
-    case LIST:     changed = move(listPos, step, -1, LV_MAX((int)planned().size() - 1, 0)); break;
+    case HOME:     changed = move(section, step, 0, 4); break;
+    case LIST:     changed = move(listPos, step, -1, LV_MAX((int)listed().size() - 1, 0)); break;
     case DETAIL:
+      leftTurns = step < 0 && scroller && lv_obj_get_scroll_top(scroller) <= 0 ? leftTurns + 1 : 0;
+      if (leftTurns >= 3) { askLeave(); return; }
       if (scroller) {
         int room = step > 0 ? lv_obj_get_scroll_bottom(scroller) : lv_obj_get_scroll_top(scroller);
         lv_obj_scroll_by(scroller, 0, -step * LV_CLAMP(0, room, 48), LV_ANIM_ON);
       }
       return;
+    case LEAVE:
+      if (step > 0 && choice) { direction = 0; go(leaveFrom); return; }   // über „Abbrechen“ hinaus gedreht: ohne Tippen zurück
+      [[fallthrough]];
     case CONFIRM:
     case WIFI:     changed = move(choice, step, 0, 1); direction = 0; break;
     case GALLERY:  changed = move(photoPos, step, 0, LV_MAX((int)photos().size() - 1, 0)); break;
@@ -631,14 +677,14 @@ static void turn(int step) {
     default: break;
   }
   if (changed) render();
+  else if (step < 0 && (screen == LIST || screen == GALLERY || screen == SETTINGS)) askLeave();   // am Anfang weiter nach links gedreht
 }
-
-static void go(Screen next) { screen = next; choice = 0; render(); }
 
 static void openDetail(Entry *e, Screen from) {
   if (hidden(*e)) return;
   current = e->id;
   detailFrom = from;
+  leftTurns = 0;
   go(DETAIL);
 }
 
@@ -650,17 +696,18 @@ static void press() {
       else if (Entry *e = nextDue()) openDetail(e, HOME);
       break;
     case LIST: {
-      std::vector<Entry *> v = planned();
+      std::vector<Entry *> v = listed();
       if (listPos < 0 || v.empty()) { filter = (filter + 1) % 4; listPos = -1; render(); }
       else openDetail(v[listPos], LIST);
       break;
     }
-    case DETAIL:   go(CONFIRM); break;
+    case DETAIL:   go(CAN_MOVE ? CONFIRM : detailFrom); break;
     case CONFIRM:
       if (choice) { go(DETAIL); break; }
       if (Entry *e = find(current)) { e->done = !e->done; netSetDone(e->id, e->done); }
-      listPos = LV_CLAMP(0, listPos, LV_MAX((int)planned().size() - 1, 0));
+      listPos = LV_CLAMP(0, listPos, LV_MAX((int)listed().size() - 1, 0));
       go(DONE);
+      if (Entry *e = find(current)) if (e->done) ringFirework();
       break;
     case DONE:     go(detailFrom); break;
     case GALLERY: {
@@ -683,6 +730,7 @@ static void press() {
       break;
     case BRIGHT:   settingsSave(); go(SETTINGS); break;
     case STATUS:   go(SETTINGS); break;
+    case LEAVE:    go(choice ? leaveFrom : leaveFrom == DETAIL ? detailFrom : HOME); break;
   }
 }
 
@@ -691,6 +739,7 @@ static void back() {
   switch (screen) {
     case HOME:     section = 0; render(); break;
     case LIST: case GALLERY: case SETTINGS: go(HOME); break;
+    case LEAVE:    go(leaveFrom == DETAIL ? detailFrom : HOME); break;
     case DETAIL:   case DONE: go(detailFrom); break;
     case CONFIRM:  go(DETAIL); break;
     case BRIGHT:   settingsSave(); go(SETTINGS); break;
@@ -713,7 +762,38 @@ void uiInput(InputEvent e) {
   }
 }
 
+// ---------- LEDs am Rand ----------
+
+static bool dueToday() {
+  if (model.today.empty()) return false;
+  for (Entry &e : model.entries)
+    if (!e.done && !e.due.empty() && e.due <= model.today && model.today <= (e.dueEnd.empty() ? e.due : e.dueEnd)) return true;
+  return false;
+}
+
+static void updateRing(lv_timer_t *) {
+  RingScene s;
+  s.setup = model.net == NET_SETUP;
+  s.online = model.online;
+  s.gallery = model.net == NET_OK && screen == GALLERY;
+  s.dueToday = model.net == NET_OK && dueToday();
+  ringTick(s);
+}
+
+// Neue Eintraege des anderen aufleuchten lassen. Der erste Stand nach dem Start gilt als bekannt.
+static void checkNew() {
+  static std::set<std::string> known;
+  static bool first = true;
+  if (model.net != NET_OK) return;
+  for (Entry &e : model.entries) {
+    if (!known.insert(e.id).second || first || e.author == settings.me) continue;
+    ringFlash(e.author == "Malin" ? 0xff2080 : e.author == "Rafael" ? 0x00c0ff : 0xffffff);
+  }
+  first = false;
+}
+
 void uiRefresh() {
+  checkNew();
   if (screen == DONE && model.net == NET_OK) return;   // Animation nicht stoeren, danach wird ohnehin gezeichnet
   int y = scroller ? lv_obj_get_scroll_y(scroller) : 0;
   direction = 0;
@@ -723,10 +803,20 @@ void uiRefresh() {
 
 static void onTap(lv_event_t *) { uiInput(IN_PRESS); }
 
+// Quer wischen fuehrt zurueck, senkrecht bleibt zum Scrollen
+static void onSwipe(lv_event_t *) {
+  lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_active());
+  if (model.net != NET_OK || !(dir & LV_DIR_HOR)) return;
+  lv_indev_wait_release(lv_indev_active());   // Loslassen soll nichts antippen
+  uiInput(IN_BACK);
+}
+
 void uiInit() {
   lv_obj_t *r = root();
   lv_obj_set_style_bg_color(r, C_BG, 0);
   lv_obj_remove_flag(r, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_event_cb(r, onTap, LV_EVENT_CLICKED, nullptr);
+  lv_obj_add_event_cb(r, onSwipe, LV_EVENT_GESTURE, nullptr);
+  lv_timer_create(updateRing, 20, nullptr);
   render();
 }

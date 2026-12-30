@@ -1,6 +1,7 @@
 #include "model.h"
 #include "photo.h"
 #include <ArduinoJson.h>
+#include <algorithm>
 #include <map>
 
 Model model;
@@ -24,6 +25,12 @@ void photoSet(const std::string &url, uint16_t *pixels) {
   p.image.data = (const uint8_t *)pixels;
 }
 
+// Erwartet die Reihenfolge der Datenbank (aelteste zuerst), sie entscheidet bei gleichem Datum
+void newestFirst(std::vector<Entry *> &v) {
+  std::reverse(v.begin(), v.end());
+  std::stable_sort(v.begin(), v.end(), [](Entry *a, Entry *b) { return a->due > b->due; });
+}
+
 bool parseEntries(const char *json, std::vector<Entry> &out) {
   JsonDocument doc;
   if (deserializeJson(doc, json) || !doc.is<JsonArray>()) return false;
@@ -35,6 +42,8 @@ bool parseEntries(const char *json, std::vector<Entry> &out) {
     e.note = get("note"); e.author = get("author"); e.location = get("location");
     e.due = get("due"); e.dueEnd = get("due_end"); e.dueTime = get("due_time").substr(0, 5);
     e.secret = o["secret"] | false;
+    e.revealEmoji = o["reveal_emoji"] | false;
+    e.revealLoc = o["reveal_loc"] | false;
     e.done = o["done"] | false;
     for (JsonVariant v : o["images"].as<JsonArray>())
       if (v.is<const char *>()) e.images.push_back(v.as<const char *>());

@@ -17,6 +17,6 @@ for f in "$K"/icons.c "$K"/font_m16.c "$K"/font_b??.c "$V/demo_photos.c"; do cc 
 # Bibliothek ohne Sanitizer: sie liest absichtlich unausgerichtet
 c++ -std=c++17 $FLAGS -c "$LIBS/JPEGDEC/src/JPEGDEC.cpp" -o "$B/jpegdec.o"
 c++ -std=c++17 -g -fsanitize=address,undefined $FLAGS -I"$LIBS/JPEGDEC/src" -I"$LIBS/ArduinoJson/src" \
-  "$K/ui.cpp" "$K/model.cpp" "$K/photo.cpp" "$V/demo.cpp" "$V/main.cpp" "$B"/*.o "$B/lvgl.a" -o "$B/vorschau"
+  "$K/ui.cpp" "$K/ring.cpp" "$K/model.cpp" "$K/photo.cpp" "$V/demo.cpp" "$V/main.cpp" "$B"/*.o "$B/lvgl.a" -o "$B/vorschau"
 "$B/vorschau" "$B/ppm"
 python3 "$ROOT/tools/vorschau/sheet.py" "$B/ppm" "$ROOT/doc/vorschau.png"

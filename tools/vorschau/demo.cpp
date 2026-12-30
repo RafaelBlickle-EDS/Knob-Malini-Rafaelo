@@ -28,7 +28,6 @@ void demoFill() {
   model.updated = "14:32";
   model.net = NET_OK;
   model.online = true;
-  model.setupCode = "12345678";
   add("🍕", "Pizza selber machen", "fun", "Malin", "2027-01-04", "19:30", "Zuhause", "Teig schon am Vorabend ansetzen. Büffelmozzarella nicht vergessen!");
   add("⛷", "Skiwochenende", "activity", "Rafael", "2027-01-22", "", "Allgäu", "Hütte ist angefragt.");
   model.entries.back().dueEnd = "2027-01-24";

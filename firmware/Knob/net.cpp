@@ -15,7 +15,8 @@
 static const char *AP_NAME = "MalinRafael-Knob";
 static const uint32_t CONNECT_MS = 15000, RETRY_MS = 10000;
 static const int MAX_PHOTO = 5 * 1024 * 1024, MAX_PHOTOS = 24;   // je 115 KB im PSRAM
-static const char *QUERY = "/rest/v1/entries?select=id,title,emoji,kind,note,images,author,due,due_end,due_time,location,secret,done&order=created_at.asc";
+// Alle Felder: eine umbenannte Spalte in der Liste wuerde sonst die ganze Abfrage scheitern lassen
+static const char *QUERY = "/rest/v1/entries?select=*&order=created_at.asc";
 
 struct Change { std::string id; bool done; };
 struct Loaded { std::string url; uint16_t *pixels; };
@@ -30,7 +31,6 @@ static struct {
   int wantPortal = -1;           // -1 nichts, 0 schliessen, 1 oeffnen
   uint32_t interval = 30000;
   time_t updated = 0;
-  std::string code;
 } shared;
 
 struct Guard {
@@ -79,10 +79,7 @@ static void openPortal() {
   for (int i = 0; i < count && i < 30; i++)
     if (WiFi.SSID(i).length()) networkOptions += "<option>" + html(WiFi.SSID(i)) + "</option>";
   WiFi.scanDelete();
-  // Verschluesselt, damit das WLAN-Passwort nicht offen durch die Luft geht
-  char code[9];
-  snprintf(code, sizeof code, "%08lu", (unsigned long)(esp_random() % 100000000));
-  WiFi.softAP(AP_NAME, code);
+  WiFi.softAP(AP_NAME);   // offen, ohne Passwort
   dns.start(53, "*", WiFi.softAPIP());
   static bool routes = false;
   if (!routes) {
@@ -105,8 +102,6 @@ static void openPortal() {
   }
   server.begin();
   portalOpen = true;
-  Guard g;
-  shared.code = code;
 }
 
 static void closePortal() {
@@ -182,7 +177,10 @@ static bool fetchEntries() {
   if (!same && !parseEntries(reply.c_str(), entries)) return false;
   if (!same) {
     wantedPhotos.clear();
-    for (Entry &e : entries) for (auto &url : e.images) wantedPhotos.push_back(url);
+    std::vector<Entry *> order;   // wie in der Galerie, damit die neuesten Fotos zuerst da sind
+    for (Entry &e : entries) order.push_back(&e);
+    newestFirst(order);
+    for (Entry *e : order) for (auto &url : e->images) wantedPhotos.push_back(url);
   }
   Guard g;
   shared.updated = time(nullptr);
@@ -252,7 +250,7 @@ static void netTask(void *) {
       if (hasChange) change = shared.changes.front();
     }
     if (portal == 1 && !portalOpen) openPortal();
-    if (portal == 0) closePortal();
+    if (portal == 0 && ssid.length()) closePortal();   // ohne gespeichertes WLAN bleibt nur die Einrichtung
     if (portalOpen) {
       dns.processNextRequest();
       server.handleClient();
@@ -320,10 +318,9 @@ bool netPoll() {
   model.updated = clockText(shared.updated, "%H:%M");
   // Ohne Datum waere der naechste Termin falsch, deshalb erst mit gestellter Uhr zeigen
   NetState net = shared.portal ? NET_SETUP : shared.everLoaded && !today.empty() ? NET_OK : shared.failed ? NET_OFFLINE : NET_LOADING;
-  if (net != model.net || shared.online != model.online || shared.code != model.setupCode) redraw = true;
+  if (net != model.net || shared.online != model.online) redraw = true;
   model.net = net;
   model.online = shared.online;
-  model.setupCode = shared.code;
   return redraw;
 }
 
