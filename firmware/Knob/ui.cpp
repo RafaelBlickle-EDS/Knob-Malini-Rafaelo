@@ -27,6 +27,9 @@ static const bool CAN_MOVE = false;   // Verschieben zwischen Ideen und Erlebtes
 static Screen screen = HOME, detailFrom = LIST, leaveFrom = LIST;
 static int section = 0, filter = 0, listPos = 0, photoPos = 0, rowPos = 0, userPos = 0, intervalPos = 0, chatPos = 0;   // listPos -1 = Filter
 static int choice = 0, direction = 0;
+static uint32_t waitSince = 0;     // „Weiter warten“ gewaehlt, 0 = Dialog zeigen
+static bool opening = false;       // Einrichtungsnetz angefordert, Suche nach Netzen dauert einige Sekunden
+static const uint32_t WAIT_MS = 60000;
 static int leftTurns = 0;       // im Detail: Rastungen nach links, obwohl schon ganz oben
 static int mailPos = 0;
 static std::string pin;          // bisher eingegebene Ziffern
@@ -320,15 +323,15 @@ static void onChoice(lv_event_t *e) {
   uiInput(IN_PRESS);
 }
 
-static void dialog(const char *emoji, const char *title, const char *body, const char *yes) {
+static void dialog(const char *emoji, const char *title, const char *body, const char *yes, const char *no = "Abbrechen", int width = 132) {
   lv_obj_t *c = column(8);
   if (!body) image(c, icon(emoji)->mid);
   text(c, title, &font_b20, C_STRONG, 190, 2);
   if (body) text(c, body, &font_m16, C_MUTED, 200, 2);
-  const char *labels[] = {yes, "Abbrechen"};
+  const char *labels[] = {yes, no};
   for (int i = 0; i < 2; i++) {
     lv_obj_t *p = pill(c, nullptr, labels[i], choice == i, C_MUTED);
-    lv_obj_set_width(p, 132);
+    lv_obj_set_width(p, width);
     lv_obj_add_flag(p, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(p, onChoice, LV_EVENT_CLICKED, (void *)(intptr_t)i);
   }
@@ -794,15 +797,22 @@ static void drawLoading() {
   lv_obj_t *c = column(8);
   image(c, icon("🎀")->big);
   text(c, "Unsere Liste", &font_b26, C_STRONG);
-  text(c, "Lade eure Liste …", &font_m16, C_MUTED);
+  text(c, opening ? "Öffne Einrichtung …" : model.wifi || model.ssid.empty() ? "Lade eure Liste …" : "Suche WLAN …", &font_m16, C_MUTED);
+  if (!opening && !model.wifi && !model.ssid.empty()) text(c, model.ssid, &font_m16, C_ACCENT, 170);
+}
+
+static void drawNoWifi() {
+  if (waitSince || opening) drawLoading();
+  else dialog("📶", "WLAN nicht erreichbar", model.ssid.c_str(), "Weiter warten", "Neues WLAN", 146);
 }
 
 static void drawOffline() {
+  if (opening) { drawLoading(); return; }
   lv_obj_t *c = column(8);
   image(c, icon("📶")->big);
-  text(c, "Keine Verbindung", &font_b20, C_STRONG);
-  text(c, "Ich versuche es weiter.", &font_m16, C_MUTED);
-  lv_obj_set_style_margin_top(pill(c, nullptr, "WLAN einrichten", true, C_INK), 6, 0);
+  text(c, "Liste nicht erreichbar", &font_b20, C_STRONG, 200, 2);
+  text(c, "Das WLAN geht. Ich versuche es weiter.", &font_m16, C_MUTED, 190, 2);
+  pill(c, nullptr, "Anderes WLAN", false, C_MUTED);   // etwa im Hotel-WLAN ohne Internet
 }
 
 static void drawSetup() {
@@ -830,6 +840,7 @@ static void render() {
   gifClose();
   if (!mailOpen()) mailId.clear();
   if (model.net == NET_LOADING) { drawLoading(); return; }
+  if (model.net == NET_NO_WIFI) { drawNoWifi(); return; }
   if (model.net == NET_OFFLINE) { drawOffline(); return; }
   if (model.net == NET_SETUP)   { drawSetup(); return; }
   switch (screen) {
@@ -1037,9 +1048,25 @@ static void back() {
   }
 }
 
+static void openSetup() {
+  opening = true;
+  netPortal(true);
+  if (model.net != NET_SETUP) render();
+}
+
 void uiInput(InputEvent e) {
+  if (e == IN_EXT_SHORT && model.net != NET_OK) e = IN_PRESS;
   if (model.net != NET_OK) {
-    if (model.net == NET_OFFLINE && e == IN_PRESS) netPortal(true);
+    if (opening) return;
+    direction = 0;
+    if (model.net == NET_NO_WIFI && waitSince) {
+      if (e == IN_PRESS) { waitSince = choice = 0; render(); }   // doch wieder waehlen
+    } else if (model.net == NET_NO_WIFI) {
+      if (e == IN_LEFT || e == IN_RIGHT) { if (move(choice, e == IN_LEFT ? -1 : 1, 0, 1)) render(); }
+      else if (e == IN_PRESS && choice) openSetup();
+      else if (e == IN_PRESS) { waitSince = LV_MAX(lv_tick_get(), 1); render(); }
+    }
+    else if (model.net == NET_OFFLINE && e == IN_PRESS) openSetup();
     else if (model.net == NET_SETUP && e == IN_BACK) netPortal(false);
     return;
   }
@@ -1067,9 +1094,14 @@ static bool dueToday() {
 }
 
 static void updateRing(lv_timer_t *) {
+  if (waitSince && lv_tick_elaps(waitSince) > WAIT_MS) {   // immer noch kein WLAN: erneut fragen
+    waitSince = choice = direction = 0;
+    if (model.net == NET_NO_WIFI) render();
+  }
   RingScene s;
   s.setup = model.net == NET_SETUP;
   s.online = model.online;
+  s.loading = model.net == NET_LOADING || (model.net == NET_NO_WIFI && waitSince) || (opening && model.net != NET_SETUP && model.net != NET_OK);
   s.gallery = model.net == NET_OK && screen == GALLERY;
   s.mail = model.net == NET_OK && !model.messages.empty();
   s.dueToday = model.net == NET_OK && dueToday();
@@ -1089,6 +1121,13 @@ static void checkNew() {
 }
 
 void uiRefresh() {
+  static NetState lastNet = NET_LOADING;
+  if (model.net != lastNet) {
+    if (model.net == NET_NO_WIFI) choice = 0;
+    if (model.net == NET_SETUP || model.net == NET_OK) opening = false;
+    waitSince = 0;
+    lastNet = model.net;
+  }
   checkNew();
   if (screen == DONE && model.net == NET_OK) return;   // Animation nicht stoeren, danach wird ohnehin gezeichnet
   // Nachricht unveraendert: stehen lassen, sonst finge das GIF bei jedem geladenen Foto von vorn an

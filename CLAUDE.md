@@ -62,7 +62,7 @@ Kein Port sichtbar oder Upload scheitert: BOOT halten, RESET kurz drücken, BOOT
 - Watchdog auf 30 s gesetzt (`netBegin`). Mit den üblichen 5 s startete der Knob neu, wenn zwei TLS-Verbindungen zugleich aufgebaut wurden.
 - Vor dem Benutzerwechsel fragt der Knob einen vierstelligen Code ab (`USER_PIN` in `secrets.h`).
 - Geheime Einträge des anderen heißen „Geheim“. Das Datum ist immer sichtbar, das Emoji nur mit `reveal_emoji`, der Ort nur mit `reveal_loc` (Häkchen in der App).
-- Das Einrichtungs-WLAN ist auf Wunsch offen, ohne Passwort.
+- Das Einrichtungs-WLAN ist auf Wunsch offen, ohne Passwort. Nach 5 Minuten ohne Aufruf des Formulars schließt es, wenn schon ein WLAN gespeichert ist. Das alte WLAN bleibt, bis das neue verbunden ist.
 - Serielle Ausgabe unter Windows mit DTR und RTS aus lesen. Sonst startet der Knob neu oder bleibt schwarz stehen.
 - Supabase verkleinert keine Bilder (Tarif, HTTP 403). Der Knob lädt die Originale (bis 5 MB, höchstens 24 Fotos) und verkleinert sie selbst.
 - Nicht am Gerät geprüft: externer Taster an GPIO 44 (laut Schaltplan richtig), I2C-Stecker, GPIO 4 und 12.

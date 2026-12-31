@@ -30,6 +30,13 @@ static float heartbeat(uint32_t t) {
   return beat(150, 60) + 0.6f * beat(400, 80);
 }
 
+// Licht laeuft im Kreis: vorn weich an, dahinter ein Schweif. Eine Runde wie der Ring auf dem Display
+static float orbit(uint32_t t, int led) {
+  float behind = fmodf(t % 1200 * RING_LEDS / 1200.0f - led + RING_LEDS, RING_LEDS);
+  float level = behind > RING_LEDS - 1 ? behind - (RING_LEDS - 1) : LV_MAX(0.0f, 1 - behind / 3);
+  return 0.03f + 0.8f * level * level;
+}
+
 void ringFirework() {
   firework = true;
   fireworkAt = lv_tick_get();
@@ -62,6 +69,8 @@ void ringTick(const RingScene &s) {
       }
       leds[i] = scale(spark[i], glow[i]);
     }
+  } else if (s.loading && !success) {
+    for (int i = 0; i < RING_LEDS; i++) leds[i] = scale(0xff2080, orbit(now, i));
   } else {
     if (s.setup) color = scale(0x0050ff, 0.08f + 0.6f * breathe(now, 3000));
     else if (success) color = scale(0x00ff40, 1 - (float)(now - successAt) / SUCCESS_MS);

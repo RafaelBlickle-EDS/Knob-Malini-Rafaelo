@@ -11,13 +11,14 @@
 #include <string.h>
 #include <string>
 
-static uint16_t frame[240 * 240];
+alignas(64) static uint16_t frame[240 * 240];   // LVGL haelt sonst wegen der Ausrichtung an
 static uint32_t now = 0;
 static std::string out;
 
 void boardSetBrightness(int) {}
 void boardRing(const uint32_t *) {}
-void netPortal(bool on) { model.net = on ? NET_SETUP : NET_OFFLINE; uiRefresh(); }
+static bool portal = false;
+void netPortal(bool on) { portal = on; }
 void netSetDone(const std::string &, bool) {}   // die Vorschau schreibt nie in die Datenbank
 void netLoadGif(const std::string &id, const std::string &) { gifKeep(id, nullptr, false); }
 void netSeen(const std::string &) {}
@@ -122,8 +123,17 @@ int main(int argc, char **argv) {
   }
   home(); model.entries[0].dueEnd = "2027-01-06"; uiRefresh(); shot("home_zeitraum");
   model.entries[0].dueEnd = "2027-02-02"; uiRefresh(); shot("home_zeitraum2"); keys("RRRP"); shot("galerie_zeitraum");
-  home(); model.net = NET_LOADING; uiRefresh(); shot("laden");
-  model.net = NET_OFFLINE; uiRefresh(); shot("offline"); keys("P"); shot("setup");
+  home(); model.net = NET_LOADING; model.wifi = true; uiRefresh(); shot("laden");
+  model.ssid = "Heimnetz"; model.wifi = false; uiRefresh(); shot("suche");
+  model.net = NET_NO_WIFI; uiRefresh(); shot("wlan_weg"); keys("P"); shot("wlan_warten");
+  if (portal) { printf("FEHLER: Warten oeffnet die Einrichtung\n"); return 1; }
+  run(61000); shot("wlan_erneut"); keys("R"); shot("wlan_neu"); keys("P"); shot("wlan_oeffnet");
+  if (!portal) { printf("FEHLER: Einrichtung nicht geoeffnet\n"); return 1; }
+  model.net = NET_SETUP; uiRefresh(); shot("setup"); keys("B");
+  if (portal) { printf("FEHLER: Einrichtung nicht geschlossen\n"); return 1; }
+  model.ssid = "Ein sehr langer WLAN-Name 5GHz-2"; model.net = NET_NO_WIFI; uiRefresh(); shot("wlan_lang");
+  model.net = NET_OFFLINE; model.wifi = true; uiRefresh(); shot("offline");
+  model.net = NET_OK; uiRefresh(); run(100);
   home(); model.entries.clear(); keys("RP"); shot("leer");
   return 0;
 }

@@ -13,7 +13,7 @@ GROUPS = [
     ("Fotos", [("detail3", "Foto im Eintrag"), ("galerie1", "Galerie 1"), ("galerie2", "Galerie 2"), ("galerie3", "Galerie 3")]),
     ("Einstellungen", [("einst1", "Menü"), ("pin1", "Code"), ("benutzer2", "Malin gewählt"), ("hell", "Helligkeit")]),
     ("Einstellungen, Fortsetzung", [("intervall", "Intervall"), ("wlan", "WLAN"), ("status", "Status")]),
-    ("Verbindung", [("laden", "Laden"), ("offline", "Kein WLAN"), ("setup", "WLAN einrichten")]),
+    ("Verbindung", [("suche", "Start"), ("wlan_weg", "WLAN fehlt"), ("setup", "Neues WLAN"), ("offline", "Kein Internet")]),
 ]
 D, CELL, ROW, LEFT = 300, 350, 420, 40
 

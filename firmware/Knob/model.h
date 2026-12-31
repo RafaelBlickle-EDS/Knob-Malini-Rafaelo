@@ -30,7 +30,8 @@ struct Message {
 struct GifView { std::string id; std::shared_ptr<Gif> gif; bool loaded; };   // loaded ohne gif = gescheitert
 static const int VIEW_PRELOAD = 1536 * 1024, VIEW_LIMIT = 3 * 1024 * 1024;   // so viel laedt der Knob voraus, so viel behaelt er hoechstens
 
-enum NetState { NET_LOADING, NET_OK, NET_OFFLINE, NET_SETUP };   // OK bleibt, sobald einmal Daten da sind
+// OK bleibt, sobald einmal Daten da sind. NO_WIFI: WLAN nicht erreichbar, OFFLINE: WLAN geht, Supabase nicht
+enum NetState { NET_LOADING, NET_OK, NET_NO_WIFI, NET_OFFLINE, NET_SETUP };
 
 struct Model {
   std::vector<Entry> entries;
@@ -40,7 +41,8 @@ struct Model {
   std::vector<GifView> views;      // GIFs des Verlaufs, zuletzt benutztes am Ende, siehe netLoadGif()
   std::string today, updated;   // JJJJ-MM-TT, HH:MM
   NetState net = NET_LOADING;
-  bool online = false;
+  bool online = false, wifi = false;   // Daten aktuell, WLAN verbunden
+  std::string ssid;                    // gespeichertes WLAN, leer = noch keins
 };
 extern Model model;
 

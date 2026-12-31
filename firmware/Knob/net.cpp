@@ -18,7 +18,8 @@
 #include <set>
 
 static const char *AP_NAME = "MalinRafael-Knob";
-static const uint32_t CONNECT_MS = 15000, RETRY_MS = 10000, CHAT_MS = 5000, HISTORY_MS = 30000;
+static const uint32_t CONNECT_MS = 15000, RETRY_MS = 10000, CHAT_MS = 5000, HISTORY_MS = 30000,
+                      REJOIN_MS = 60000, PORTAL_MS = 5 * 60000;
 static const int MAX_PHOTO = 5 * 1024 * 1024, MAX_PHOTOS = 24;   // je 115 KB im PSRAM
 static const int MAX_GIF = 1536 * 1024, MAX_GIFS = 3;             // so viele werden im Voraus geladen
 // Alle Felder: eine umbenannte Spalte in der Liste wuerde sonst die ganze Abfrage scheitern lassen
@@ -31,7 +32,9 @@ struct Loaded { std::string url; uint16_t *pixels; };
 static SemaphoreHandle_t lock;
 static struct {
   std::vector<Entry> entries;
-  bool fresh = false, everLoaded = false, online = false, portal = false, failed = false;
+  bool fresh = false, everLoaded = false, online = false, portal = false;
+  bool wifi = false, noWifi = false, noData = false;
+  std::string ssid;
   std::vector<Loaded> photos;
   std::vector<Change> changes;   // noch nicht an Supabase gemeldet
   int wantPortal = -1;           // -1 nichts, 0 schliessen, 1 oeffnen
@@ -59,6 +62,7 @@ static WebServer server(80);
 static DNSServer dns;
 static String ssid, password, portalSsid, portalPassword, networkOptions, lastReply;
 static bool portalOpen = false, portalSubmitted = false;
+static uint32_t portalUsed = 0;   // zuletzt geoeffnet oder Formular aufgerufen
 static std::vector<std::string> wantedPhotos;
 static std::set<std::string> triedPhotos;
 static std::map<std::string, int> photoTries;   // nur Verbindungsfehler
@@ -87,8 +91,34 @@ static void page(const String &body) {
               "button{background:#ff5fa2;color:#2a0a19;font-weight:700;border:0}</style><h2>Unsere Liste</h2>" + body);
 }
 
+// Laeuft noch ein Verbindungsversuch, nimmt das WLAN weder neue Zugangsdaten noch eine Suche an
+static void leave() {
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect();
+  delay(300);
+}
+
+static volatile uint32_t refusedAt = 0;   // Router hat abgelehnt, 0 = nein
+
+static void onDisconnect(arduino_event_id_t, arduino_event_info_t info) {
+  int reason = info.wifi_sta_disconnected.reason;
+  if (reason == WIFI_REASON_ASSOC_LEAVE || reason == WIFI_REASON_STA_LEAVING || reason == WIFI_REASON_NO_AP_FOUND) return;
+  Serial.printf("WLAN getrennt, Grund %d\n", reason);
+  refusedAt = max(millis(), 1UL);
+}
+
+static void join(const String &name, const String &pass) {
+  leave();
+  refusedAt = 0;
+  WiFi.setAutoReconnect(true);
+  for (int i = 0; i < 5 && !(WiFi.STA.begin() && WiFi.STA.connect(name.c_str(), pass.c_str())); i++) { WiFi.disconnect(); delay(300); }
+}
+
+// Nach manchen Ablehnungen gibt die Bibliothek auf, obwohl der naechste Versuch klappt
+static bool refused() { return refusedAt && WiFi.status() != WL_CONNECTED && millis() - refusedAt > 4000; }
+
 static void openPortal() {
-  WiFi.disconnect();   // sonst schlaegt die Suche fehl
+  leave();
   WiFi.mode(WIFI_AP_STA);
   int count = WiFi.scanNetworks();
   networkOptions = "";
@@ -101,6 +131,7 @@ static void openPortal() {
   if (!routes) {
     routes = true;
     server.on("/", [] {
+      portalUsed = millis();
       page("<form method=post action=/save><label>WLAN (nur 2,4 GHz)<select name=ssid>" + networkOptions +
            "</select></label><label>Passwort<input name=password type=password maxlength=63></label><button>Verbinden</button></form>");
     });
@@ -118,6 +149,7 @@ static void openPortal() {
   }
   server.begin();
   portalOpen = true;
+  portalUsed = millis();
 }
 
 static void closePortal() {
@@ -127,16 +159,20 @@ static void closePortal() {
   WiFi.softAPdisconnect(true);
   WiFi.mode(WIFI_STA);
   portalOpen = false;
-  if (WiFi.status() != WL_CONNECTED && ssid.length()) WiFi.begin(ssid.c_str(), password.c_str());
+  if (WiFi.status() != WL_CONNECTED && ssid.length()) join(ssid, password);
 }
 
 static void tryPortalCredentials() {
   portalSubmitted = false;
   uint32_t start = millis();
   while (millis() - start < 800) { server.handleClient(); delay(10); }   // Antwortseite noch ausliefern
-  WiFi.begin(portalSsid.c_str(), portalPassword.c_str());
+  join(portalSsid, portalPassword);
   start = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - start < CONNECT_MS) { server.handleClient(); delay(20); }
+  while (WiFi.status() != WL_CONNECTED && millis() - start < CONNECT_MS) {
+    server.handleClient();
+    delay(20);
+    if (refused()) join(portalSsid, portalPassword);
+  }
   if (WiFi.status() == WL_CONNECTED) {
     ssid = portalSsid;
     password = portalPassword;
@@ -144,9 +180,10 @@ static void tryPortalCredentials() {
     wifiPrefs.putString("pass", password);
     closePortal();
   } else {
-    WiFi.disconnect();   // Portal bleibt offen fuer den naechsten Versuch
+    leave();   // Portal bleibt offen fuer den naechsten Versuch
   }
   portalPassword = "";
+  portalUsed = millis();
 }
 
 // ---------- Supabase ----------
@@ -250,13 +287,13 @@ static void netTask(void *) {
   ssid = wifiPrefs.getString("ssid", "");
   password = wifiPrefs.getString("pass", "");
   WiFi.persistent(false);
+  WiFi.onEvent(onDisconnect, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(true);
   configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org");
-  if (ssid.length()) WiFi.begin(ssid.c_str(), password.c_str());
+  if (ssid.length()) join(ssid, password);
   else openPortal();
 
-  uint32_t lastSync = 0, started = millis();
+  uint32_t lastSync = 0, started = millis(), rejoin = started;
   bool synced = false;
   for (;;) {
     int portal;
@@ -270,9 +307,17 @@ static void netTask(void *) {
       interval = shared.interval;
       hasChange = !shared.changes.empty();
       if (hasChange) change = shared.changes.front();
+      shared.ssid = ssid.c_str();
+      shared.wifi = !portalOpen && WiFi.status() == WL_CONNECTED;
+      if (shared.wifi) shared.noWifi = false;   // gleich sichtbar, nicht erst nach dem Laden
+      else shared.noData = false;
     }
     if (portal == 1 && !portalOpen) openPortal();
-    if (portal == 0 && ssid.length()) closePortal();   // ohne gespeichertes WLAN bleibt nur die Einrichtung
+    bool unused = portalOpen && !portalSubmitted && millis() - portalUsed > PORTAL_MS;
+    if ((portal == 0 || unused) && portalOpen && ssid.length()) {   // ohne gespeichertes WLAN bleibt nur die Einrichtung
+      closePortal();
+      started = rejoin = millis();              // dem alten WLAN wieder Zeit geben
+    }
     if (portalOpen) {
       dns.processNextRequest();
       server.handleClient();
@@ -280,7 +325,12 @@ static void netTask(void *) {
     }
 
     bool online = !portalOpen && WiFi.status() == WL_CONNECTED;
-    bool failed = !online && millis() - started > CONNECT_MS + 5000;
+    if (online || portalOpen) rejoin = millis();
+    else if (ssid.length() && (refused() || millis() - rejoin > REJOIN_MS)) {
+      rejoin = millis();
+      join(ssid, password);
+    }
+    bool failed = !online && !portalOpen && millis() - started > CONNECT_MS + 5000;
     bool due = !lastSync || millis() - lastSync >= (synced ? interval : RETRY_MS);
     if (online && hasChange && (due || synced)) {
       synced = sendChange(change);
@@ -307,7 +357,8 @@ static void netTask(void *) {
       Guard g;
       shared.online = online && synced;
       shared.portal = portalOpen;
-      shared.failed = failed || (online && lastSync && !synced);
+      shared.noWifi = failed;
+      shared.noData = online && lastSync && !synced;
     }
     delay(portalOpen ? 5 : 50);
   }
@@ -565,10 +616,12 @@ bool netPoll() {
   }
   model.updated = clockText(shared.updated, "%H:%M");
   // Ohne Datum waere der naechste Termin falsch, deshalb erst mit gestellter Uhr zeigen
-  NetState net = shared.portal ? NET_SETUP : shared.everLoaded && !today.empty() ? NET_OK : shared.failed ? NET_OFFLINE : NET_LOADING;
-  if (net != model.net || shared.online != model.online) redraw = true;
+  NetState net = shared.portal ? NET_SETUP : shared.everLoaded && !today.empty() ? NET_OK : shared.noWifi ? NET_NO_WIFI : shared.noData ? NET_OFFLINE : NET_LOADING;
+  if (net != model.net || shared.online != model.online || (net != NET_OK && (shared.wifi != model.wifi || shared.ssid != model.ssid))) redraw = true;
   model.net = net;
   model.online = shared.online;
+  model.wifi = shared.wifi;
+  model.ssid = shared.ssid;
   const Message *next = net == NET_OK && shared.wantId.empty() ? gifPreload() : nullptr;
   if (next) {
     shared.wantId = next->id;

@@ -356,7 +356,8 @@ Der runde Screen ist dunkel → wir nutzen die **Dark-Mode-Palette** der App 1:1
 
 ### 6.2 Zustände / Feedback
 - **Laden:** dezenter pinker Spinner im Kreis.
-- **Kein WLAN:** Hinweis + „WLAN einrichten" anbieten.
+- **WLAN nicht erreichbar** (nach etwa 20 s, solange noch keine Liste geladen ist): Name des WLANs und die Wahl „Weiter warten" oder „Neues WLAN". Beim Warten sucht der Knob weiter und fragt nach einer Minute erneut. Das gespeicherte WLAN wird erst ersetzt, wenn das neue verbunden ist.
+- **WLAN geht, Liste nicht erreichbar:** eigener Hinweis, der Knob versucht es weiter. Drücken öffnet die Einrichtung.
 - **Abgehakt:** kurze Herz-/Konfetti-Animation, dann Liste aktualisiert.
 - **Leerzustand:** freundlicher Text („Noch nichts geplant 🌱").
 
